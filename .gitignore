@@ -1,0 +1,29 @@
+# Data game & kunci milik pengguna - JANGAN PERNAH di-commit
+game_data/*
+!game_data/.gitkeep
+*.keys
+prod.keys
+title.keys
+*.nsp
+*.xci
+*.nca
+*.nso
+*.nro
+*.elf
+
+# Kode hasil lifting (turunan dari kode game)
+generated/*
+!generated/.gitkeep
+
+# Build
+build/
+out/
+cmake-build-*/
+.vs/
+.idea/
+.vscode/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
