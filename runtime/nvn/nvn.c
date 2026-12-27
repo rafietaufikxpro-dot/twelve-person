@@ -102,7 +102,10 @@ NVN_BODY(texture_builder_set_size_2d) { nvn_texture_builder_set_size_2d((void *)
 NVN_BODY(texture_builder_set_size_3d) { nvn_texture_builder_set_size_3d((void *)a0, (int64_t)a1, (int64_t)a2, (int64_t)a3);
     return 0;
 }
-NVN_BODY(texture_builder_set_swizzle) { nvn_texture_builder_set_swizzle((void *)a0, (int64_t)a1, (int64_t)a2, (int64_t)a3, (a3 >> 8));
+static uint64_t nvn_body_texture_builder_set_swizzle(uint64_t a0, uint64_t a1,
+                                                     uint64_t a2, uint64_t a3,
+                                                     uint64_t a4) {
+    nvn_texture_builder_set_swizzle((void *)a0, (int64_t)a1, (int64_t)a2, (int64_t)a3, (int64_t)a4);
     return 0;
 }
 NVN_BODY(texture_builder_set_storage) { nvn_texture_builder_set_storage((void *)a0, a1, a2);
@@ -137,7 +140,7 @@ NVN_BODY(sampler_builder_defaults) { nvn_sampler_builder_defaults((void *)a0);
 NVN_BODY(sampler_builder_set_min_mag_filter) { nvn_sampler_builder_set_min_mag_filter((void *)a0, (int64_t)a1);
     return 0;
 }
-NVN_BODY(sampler_builder_set_wrap_mode) { nvn_sampler_builder_set_wrap_mode((void *)a0, (int64_t)a1);
+NVN_BODY(sampler_builder_set_wrap_mode) { nvn_sampler_builder_set_wrap_mode3((void *)a0, (int64_t)a1, (int64_t)a2, (int64_t)a3);
     return 0;
 }
 NVN_BODY(sampler_builder_set_lod_bias) { nvn_sampler_builder_set_lod_bias((void *)a0, (float)(int32_t)a1);
@@ -276,6 +279,7 @@ NVN_BODY(sampler_get_lod_bias) { return (uint64_t)(int64_t)nvn_obj_sampler_get_l
 NVN_BODY(sampler_pool_initialize) { return (uint64_t)nvn_obj_sampler_pool_initialize((void *)a0, (void *)a1, (size_t)a2, (int32_t)a3); }
 NVN_BODY(sampler_pool_finalize) { nvn_obj_sampler_pool_finalize((void *)a0); return 0; }
 NVN_BODY(sampler_pool_register_sampler) { nvn_obj_sampler_pool_register_sampler((void *)a0, (int32_t)a1, (const void *)a2); return 0; }
+NVN_BODY(sampler_pool_register_sampler_builder) { nvn_obj_sampler_pool_register_sampler_builder((void *)a0, (int32_t)a1, (const void *)a2); return 0; }
 NVN_BODY(sampler_pool_get_size) { return (uint64_t)nvn_obj_sampler_pool_get_size((const void *)a0); }
 
 /* ---- Sync ---- */
@@ -293,12 +297,10 @@ NVN_BODY(queue_submit_commands) {
     return (uint64_t)nvn_replay_submit(handles, num);
 }
 /* nvnQueueFlush(queue) */
-NVN_BODY(queue_flush) { NVN_UNUSED0; nvn_replay_flush(); return 0; }
-/* nvnQueueFenceSync(queue, sync, condition, flags) — treat as flush then signal */
+NVN_BODY(queue_flush) { NVN_UNUSED0; return 0; }
+/* nvnQueueFenceSync(queue, sync, condition, flags) — sync already signaled in our batched frame model */
 NVN_BODY(queue_fence_sync) {
     NVN_UNUSED2;
-    nvn_replay_flush();
-    /* Mark the sync object as signaled (a1 = sync ptr) */
     (void)a1;
     return 0;
 }
@@ -315,6 +317,141 @@ NVN_BODY(program_initialize) { NVN_UNUSED1; return (uint64_t)nvn_vk_program_init
 NVN_BODY(program_finalize) { NVN_UNUSED0; nvn_vk_program_finalize((void *)a0); return 0; }
 NVN_BODY(program_set_shaders) { return (uint64_t)nvn_vk_program_set_shaders((void *)a0, (int)a1, (const void *)a2); }
 NVN_BODY(program_set_shaders_ext) { return (uint64_t)nvn_vk_program_set_shaders((void *)a0, (int)a1, (const void *)a2); }
+
+static uint64_t nvn_body_blend_state_defaults(uint64_t a0) {
+    uint8_t *b = (uint8_t *)(uintptr_t)a0;
+    if (b) {
+        b[0] = 2; /* ONE */
+        b[1] = 1; /* ZERO */
+        b[2] = 2; /* ONE */
+        b[3] = 1; /* ZERO */
+        b[4] = 1; /* ADD */
+        b[5] = 1; /* ADD */
+        b[6] = 0; /* target */
+        b[7] = 1; /* valid marker */
+    }
+    return 0;
+}
+static uint64_t nvn_body_blend_state_set_func(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
+    uint8_t *b = (uint8_t *)(uintptr_t)a0;
+    if (b) {
+        b[0] = (uint8_t)a1;
+        b[1] = (uint8_t)a2;
+        b[2] = (uint8_t)a3;
+        b[3] = (uint8_t)a4;
+        b[7] = 1;
+    }
+    return 0;
+}
+static uint64_t nvn_body_blend_state_set_eq(uint64_t a0, uint64_t a1, uint64_t a2) {
+    uint8_t *b = (uint8_t *)(uintptr_t)a0;
+    if (b) {
+        b[4] = (uint8_t)a1;
+        b[5] = (uint8_t)a2;
+        b[7] = 1;
+    }
+    return 0;
+}
+static uint64_t nvn_body_color_state_set_blend_enable(uint64_t a0, uint64_t a1, uint64_t a2) {
+    uint8_t *c = (uint8_t *)(uintptr_t)a0;
+    if (c && a1 < 8) {
+        if (a2) c[0] |= (uint8_t)(1u << a1);
+        else    c[0] &= (uint8_t)~(1u << a1);
+        c[3] = 1;
+    }
+    return 0;
+}
+
+/* ---- Additional Device, Queue, State & Resource Bodies ---- */
+static int32_t g_nvn_window_origin_mode = 0;
+static int32_t g_nvn_depth_mode = 0;
+
+NVN_BODY(bootstrap_loader) { NVN_UNUSED1; return (uint64_t)(uintptr_t)nvn_bootstrap_loader((const char *)a0); }
+NVN_BODY(device_get_proc_address) {
+    NVN_UNUSED2;
+    const char *name = (const char *)(uintptr_t)(a1 ? a1 : a0);
+    return (uint64_t)(uintptr_t)nvn_device_get_proc_address(name);
+}
+NVN_BODY(device_get_integer) { NVN_UNUSED2; return (uint64_t)nvn_device_get_integer((uint32_t)a1, (int32_t *)a2); }
+NVN_BODY(device_set_window_origin_mode) { NVN_UNUSED2; g_nvn_window_origin_mode = (int32_t)a1; return 0; }
+NVN_BODY(device_get_window_origin_mode) { NVN_UNUSED1; return (uint64_t)g_nvn_window_origin_mode; }
+NVN_BODY(device_set_depth_mode) { NVN_UNUSED2; g_nvn_depth_mode = (int32_t)a1; return 0; }
+NVN_BODY(device_get_depth_mode) { NVN_UNUSED1; return (uint64_t)g_nvn_depth_mode; }
+NVN_BODY(device_get_texture_handle) { NVN_UNUSED2; return ((uint64_t)(uint32_t)a1) | (((uint64_t)(uint32_t)a2) << 20); }
+NVN_BODY(device_get_handle_id) { NVN_UNUSED2; return (uint64_t)(uint32_t)a1; }
+NVN_BODY(device_get_timestamp) { NVN_UNUSED0; return 1000000ULL; }
+NVN_BODY(queue_finish) { NVN_UNUSED0; nvn_replay_flush(); return 0; }
+NVN_BODY(queue_get_zero) { NVN_UNUSED0; return 0; }
+static int32_t g_window_crop[4] = { 0, 0, 1280, 720 };
+NVN_BODY(window_set_crop) {
+    (void)a0;
+    g_window_crop[0] = (int32_t)a1;
+    g_window_crop[1] = (int32_t)a2;
+    if ((int32_t)a3 > 0) g_window_crop[2] = (int32_t)a3;
+    return 0;
+}
+NVN_BODY(window_get_crop) {
+    (void)a0; (void)a2; (void)a3;
+    if (a1) {
+        int32_t *rect = (int32_t *)(uintptr_t)a1;
+        rect[0] = g_window_crop[0];
+        rect[1] = g_window_crop[1];
+        rect[2] = g_window_crop[2] > 0 ? g_window_crop[2] : 1280;
+        rect[3] = g_window_crop[3] > 0 ? g_window_crop[3] : 720;
+    }
+    return 0;
+}
+
+NVN_BODY(noop) { NVN_UNUSED0; return 0; }
+NVN_BODY(ret_true) { NVN_UNUSED0; return 1; }
+NVN_BODY(align_4096) { NVN_UNUSED0; return 4096; }
+NVN_BODY(state_defaults_4) { NVN_UNUSED1; if (a0) memset((void *)a0, 0, 4); return 0; }
+NVN_BODY(state_defaults_8) { NVN_UNUSED1; if (a0) memset((void *)a0, 0, 8); return 0; }
+NVN_BODY(state_defaults_24) { NVN_UNUSED1; if (a0) memset((void *)a0, 0, 24); return 0; }
+NVN_BODY(texture_view_defaults) { NVN_UNUSED1; if (a0) memset((void *)a0, 0, 40); return 0; }
+static uint64_t nvn_body_texture_view_set_swizzle(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4) {
+    if (a0) {
+        uint8_t *v = (uint8_t *)(uintptr_t)a0;
+        v[0] = 'S'; v[1] = 'W'; v[2] = 'Z'; v[3] = 1;
+        v[4] = (uint8_t)a1;
+        v[5] = (uint8_t)a2;
+        v[6] = (uint8_t)a3;
+        v[7] = (uint8_t)a4;
+    }
+    return 0;
+}
+NVN_BODY(vattrib_set_format) {
+    (void)a3;
+    if (a0) {
+        uint32_t cur = *(uint32_t *)a0;
+        *(uint32_t *)a0 = (cur & 0xff000000u) | ((uint32_t)a1 & 0xffu) | (((uint32_t)a2 & 0xffffu) << 8);
+    }
+    return 0;
+}
+NVN_BODY(vattrib_set_stream) {
+    (void)a2; (void)a3;
+    if (a0) {
+        uint32_t cur = *(uint32_t *)a0;
+        *(uint32_t *)a0 = (cur & 0x00ffffffu) | (((uint32_t)a1 & 0xffu) << 24);
+    }
+    return 0;
+}
+NVN_BODY(vstream_set_stride) {
+    (void)a2; (void)a3;
+    if (a0) ((uint32_t *)a0)[0] = (uint32_t)a1;
+    return 0;
+}
+NVN_BODY(vstream_set_divisor) {
+    (void)a2; (void)a3;
+    if (a0) ((uint32_t *)a0)[1] = (uint32_t)a1;
+    return 0;
+}
+NVN_BODY(vstream_get_stride) {
+    NVN_UNUSED1;
+    return a0 ? (uint64_t)((const uint32_t *)a0)[0] : 0;
+}
 
 /* the names that have a body, and the body each one has */
 static const struct {
@@ -440,7 +577,7 @@ static const struct {
     { "nvnSamplerPoolInitialize", nvn_body_sampler_pool_initialize },
     { "nvnSamplerPoolFinalize", nvn_body_sampler_pool_finalize },
     { "nvnSamplerPoolRegisterSampler", nvn_body_sampler_pool_register_sampler },
-    { "nvnSamplerPoolRegisterSamplerBuilder", nvn_body_sampler_pool_register_sampler },
+    { "nvnSamplerPoolRegisterSamplerBuilder", nvn_body_sampler_pool_register_sampler_builder },
     { "nvnSamplerPoolGetSize", nvn_body_sampler_pool_get_size },
 
     /* Sync */
@@ -577,6 +714,189 @@ static const struct {
     { "nvnProgramFinalize", nvn_body_program_finalize },
     { "nvnProgramSetShaders", nvn_body_program_set_shaders },
     { "nvnProgramSetShadersExt", nvn_body_program_set_shaders_ext },
+    { "nvnProgramSetDebugLabel", nvn_body_noop },
+    { "nvnProgramSetSampleShading", nvn_body_noop },
+    { "nvnProgramSetSubroutineLinkage", nvn_body_ret_true },
+
+    /* Bootstrap & Device queries */
+    { "nvnBootstrapLoader", nvn_body_bootstrap_loader },
+    { "nvnBootstrapLoaderInternal", nvn_body_bootstrap_loader },
+    { "nvnDeviceGetProcAddress", nvn_body_device_get_proc_address },
+    { "nvnDeviceGetInteger", nvn_body_device_get_integer },
+    { "nvnDeviceSetWindowOriginMode", nvn_body_device_set_window_origin_mode },
+    { "nvnDeviceGetWindowOriginMode", nvn_body_device_get_window_origin_mode },
+    { "nvnDeviceSetDepthMode", nvn_body_device_set_depth_mode },
+    { "nvnDeviceGetDepthMode", nvn_body_device_get_depth_mode },
+    { "nvnDeviceGetTextureHandle", nvn_body_device_get_texture_handle },
+    { "nvnDeviceGetTexelFetchHandle", nvn_body_device_get_handle_id },
+    { "nvnDeviceGetImageHandle", nvn_body_device_get_handle_id },
+    { "nvnDeviceGetSeparateTextureHandle", nvn_body_device_get_handle_id },
+    { "nvnDeviceGetSeparateSamplerHandle", nvn_body_device_get_handle_id },
+    { "nvnDeviceGetCurrentTimestampInNanoseconds", nvn_body_device_get_timestamp },
+    { "nvnDeviceGetTimestampInNanoseconds", nvn_body_device_get_timestamp },
+    { "nvnDeviceApplyDeferredFinalizes", nvn_body_noop },
+    { "nvnDeviceFinalizeCommandHandle", nvn_body_noop },
+    { "nvnDeviceInstallDebugCallback", nvn_body_noop },
+    { "nvnDeviceSetDebugLabel", nvn_body_noop },
+    { "nvnDeviceIsExternalDebuggerAttached", nvn_body_queue_get_zero },
+    { "nvnDeviceRegisterFastClearColor", nvn_body_ret_true },
+    { "nvnDeviceRegisterFastClearColori", nvn_body_ret_true },
+    { "nvnDeviceRegisterFastClearColorui", nvn_body_ret_true },
+    { "nvnDeviceRegisterFastClearDepth", nvn_body_ret_true },
+    { "nvnDeviceSetIntermediateShaderCache", nvn_body_noop },
+
+    /* Queue extras */
+    { "nvnQueueFinish", nvn_body_queue_finish },
+    { "nvnQueueGetError", nvn_body_queue_get_zero },
+    { "nvnQueueGetTotalCommandMemoryUsed", nvn_body_queue_get_zero },
+    { "nvnQueueGetTotalComputeMemoryUsed", nvn_body_queue_get_zero },
+    { "nvnQueueGetTotalControlMemoryUsed", nvn_body_queue_get_zero },
+    { "nvnQueueResetMemoryUsageCounts", nvn_body_noop },
+    { "nvnQueueBuilderSetDevice", nvn_body_noop },
+    { "nvnQueueBuilderGetDevice", nvn_body_queue_get_zero },
+    { "nvnQueueSetDebugLabel", nvn_body_noop },
+
+    /* Pipeline State Objects */
+    { "nvnBlendStateSetDefaults", nvn_body_blend_state_defaults },
+    { "nvnBlendStateSetBlendTarget", nvn_body_noop },
+    { "nvnBlendStateSetBlendFunc", nvn_body_blend_state_set_func },
+    { "nvnBlendStateSetBlendEquation", nvn_body_blend_state_set_eq },
+    { "nvnBlendStateSetAdvancedMode", nvn_body_noop },
+    { "nvnBlendStateSetAdvancedOverlap", nvn_body_noop },
+    { "nvnBlendStateSetAdvancedPremultipliedSrc", nvn_body_noop },
+    { "nvnBlendStateSetAdvancedNormalizedDst", nvn_body_noop },
+    { "nvnBlendStateGetBlendTarget", nvn_body_queue_get_zero },
+    { "nvnBlendStateGetBlendFunc", nvn_body_noop },
+    { "nvnBlendStateGetBlendEquation", nvn_body_noop },
+    { "nvnBlendStateGetAdvancedMode", nvn_body_queue_get_zero },
+    { "nvnBlendStateGetAdvancedOverlap", nvn_body_queue_get_zero },
+    { "nvnBlendStateGetAdvancedPremultipliedSrc", nvn_body_queue_get_zero },
+    { "nvnBlendStateGetAdvancedNormalizedDst", nvn_body_queue_get_zero },
+    { "nvnChannelMaskStateSetDefaults", nvn_body_state_defaults_4 },
+    { "nvnChannelMaskStateSetChannelMask", nvn_body_noop },
+    { "nvnChannelMaskStateGetChannelMask", nvn_body_noop },
+    { "nvnColorStateSetDefaults", nvn_body_state_defaults_4 },
+    { "nvnColorStateSetBlendEnable", nvn_body_color_state_set_blend_enable },
+    { "nvnColorStateSetLogicOp", nvn_body_noop },
+    { "nvnColorStateSetAlphaTest", nvn_body_noop },
+    { "nvnColorStateGetBlendEnable", nvn_body_queue_get_zero },
+    { "nvnColorStateGetLogicOp", nvn_body_queue_get_zero },
+    { "nvnColorStateGetAlphaTest", nvn_body_queue_get_zero },
+    { "nvnDepthStencilStateSetDefaults", nvn_body_state_defaults_8 },
+    { "nvnDepthStencilStateSetDepthTestEnable", nvn_body_noop },
+    { "nvnDepthStencilStateSetDepthWriteEnable", nvn_body_noop },
+    { "nvnDepthStencilStateSetDepthFunc", nvn_body_noop },
+    { "nvnDepthStencilStateSetStencilTestEnable", nvn_body_noop },
+    { "nvnDepthStencilStateSetStencilFunc", nvn_body_noop },
+    { "nvnDepthStencilStateSetStencilOp", nvn_body_noop },
+    { "nvnDepthStencilStateGetDepthTestEnable", nvn_body_queue_get_zero },
+    { "nvnDepthStencilStateGetDepthWriteEnable", nvn_body_queue_get_zero },
+    { "nvnDepthStencilStateGetDepthFunc", nvn_body_queue_get_zero },
+    { "nvnDepthStencilStateGetStencilTestEnable", nvn_body_queue_get_zero },
+    { "nvnDepthStencilStateGetStencilFunc", nvn_body_queue_get_zero },
+    { "nvnDepthStencilStateGetStencilOp", nvn_body_noop },
+    { "nvnMultisampleStateSetDefaults", nvn_body_state_defaults_24 },
+    { "nvnMultisampleStateSetMultisampleEnable", nvn_body_noop },
+    { "nvnMultisampleStateSetSamples", nvn_body_noop },
+    { "nvnMultisampleStateSetAlphaToCoverageEnable", nvn_body_noop },
+    { "nvnMultisampleStateSetAlphaToCoverageDither", nvn_body_noop },
+    { "nvnMultisampleStateSetRasterSamples", nvn_body_noop },
+    { "nvnMultisampleStateSetCoverageModulationMode", nvn_body_noop },
+    { "nvnMultisampleStateSetCoverageToColorEnable", nvn_body_noop },
+    { "nvnMultisampleStateSetCoverageToColorOutput", nvn_body_noop },
+    { "nvnMultisampleStateSetSampleLocationsEnable", nvn_body_noop },
+    { "nvnMultisampleStateSetSampleLocationsGridEnable", nvn_body_noop },
+    { "nvnMultisampleStateSetSampleLocations", nvn_body_noop },
+    { "nvnMultisampleStateGetMultisampleEnable", nvn_body_queue_get_zero },
+    { "nvnMultisampleStateGetSamples", nvn_body_queue_get_zero },
+    { "nvnMultisampleStateGetAlphaToCoverageEnable", nvn_body_queue_get_zero },
+    { "nvnMultisampleStateGetAlphaToCoverageDither", nvn_body_queue_get_zero },
+    { "nvnMultisampleStateGetRasterSamples", nvn_body_queue_get_zero },
+    { "nvnMultisampleStateGetCoverageModulationMode", nvn_body_queue_get_zero },
+    { "nvnMultisampleStateGetCoverageToColorEnable", nvn_body_queue_get_zero },
+    { "nvnMultisampleStateGetCoverageToColorOutput", nvn_body_queue_get_zero },
+    { "nvnMultisampleStateGetSampleLocationsEnable", nvn_body_queue_get_zero },
+    { "nvnMultisampleStateGetSampleLocationsGridEnable", nvn_body_queue_get_zero },
+    { "nvnMultisampleStateGetSampleLocationsGrid", nvn_body_noop },
+    { "nvnPolygonStateSetDefaults", nvn_body_state_defaults_4 },
+    { "nvnPolygonStateSetCullFace", nvn_body_noop },
+    { "nvnPolygonStateSetFrontFace", nvn_body_noop },
+    { "nvnPolygonStateSetPolygonMode", nvn_body_noop },
+    { "nvnPolygonStateSetPolygonOffsetEnables", nvn_body_noop },
+    { "nvnPolygonStateGetCullFace", nvn_body_queue_get_zero },
+    { "nvnPolygonStateGetFrontFace", nvn_body_queue_get_zero },
+    { "nvnPolygonStateGetPolygonMode", nvn_body_queue_get_zero },
+    { "nvnPolygonStateGetPolygonOffsetEnables", nvn_body_queue_get_zero },
+    { "nvnVertexAttribStateSetDefaults", nvn_body_state_defaults_4 },
+    { "nvnVertexAttribStateSetFormat", nvn_body_vattrib_set_format },
+    { "nvnVertexAttribStateSetStreamIndex", nvn_body_vattrib_set_stream },
+    { "nvnVertexAttribStateGetFormat", nvn_body_noop },
+    { "nvnVertexAttribStateGetStreamIndex", nvn_body_queue_get_zero },
+    { "nvnVertexStreamStateSetDefaults", nvn_body_state_defaults_8 },
+    { "nvnVertexStreamStateSetStride", nvn_body_vstream_set_stride },
+    { "nvnVertexStreamStateSetDivisor", nvn_body_vstream_set_divisor },
+    { "nvnVertexStreamStateGetStride", nvn_body_vstream_get_stride },
+    { "nvnVertexStreamStateGetDivisor", nvn_body_queue_get_zero },
+
+    /* Resource & Window helpers */
+    { "nvnMemoryPoolFlushMappedRange", nvn_body_noop },
+    { "nvnMemoryPoolInvalidateMappedRange", nvn_body_noop },
+    { "nvnMemoryPoolSetDebugLabel", nvn_body_noop },
+    { "nvnBufferFlushMappedRange", nvn_body_noop },
+    { "nvnBufferInvalidateMappedRange", nvn_body_noop },
+    { "nvnBufferSetDebugLabel", nvn_body_noop },
+    { "nvnBufferGetDebugID", nvn_body_queue_get_zero },
+    { "nvnTextureBuilderSetDevice", nvn_body_noop },
+    { "nvnTextureBuilderGetDevice", nvn_body_queue_get_zero },
+    { "nvnTextureBuilderGetStorageAlignment", nvn_body_align_4096 },
+    { "nvnTextureBuilderGetStorageClass", nvn_body_queue_get_zero },
+    { "nvnTextureFlushTexels", nvn_body_noop },
+    { "nvnTextureInvalidateTexels", nvn_body_noop },
+    { "nvnTextureWriteTexels", nvn_body_noop },
+    { "nvnTextureWriteTexelsStrided", nvn_body_noop },
+    { "nvnTextureReadTexels", nvn_body_noop },
+    { "nvnTextureReadTexelsStrided", nvn_body_noop },
+    { "nvnTextureSetDebugLabel", nvn_body_noop },
+    { "nvnTextureGetDebugID", nvn_body_queue_get_zero },
+    { "nvnTexturePoolSetDebugLabel", nvn_body_noop },
+    { "nvnTextureViewSetDefaults", nvn_body_texture_view_defaults },
+    { "nvnTextureViewSetFormat", nvn_body_noop },
+    { "nvnTextureViewSetLayers", nvn_body_noop },
+    { "nvnTextureViewSetLevels", nvn_body_noop },
+    { "nvnTextureViewSetSwizzle", nvn_body_texture_view_set_swizzle },
+    { "nvnTextureViewSetTarget", nvn_body_noop },
+    { "nvnTextureViewSetDepthStencilMode", nvn_body_noop },
+    { "nvnSamplerBuilderSetDevice", nvn_body_noop },
+    { "nvnSamplerBuilderGetDevice", nvn_body_queue_get_zero },
+    { "nvnSamplerBuilderSetLodClamp", nvn_body_noop },
+    { "nvnSamplerBuilderGetLodClamp", nvn_body_noop },
+    { "nvnSamplerBuilderSetBorderColor", nvn_body_noop },
+    { "nvnSamplerBuilderSetBorderColori", nvn_body_noop },
+    { "nvnSamplerBuilderSetBorderColorui", nvn_body_noop },
+    { "nvnSamplerSetDebugLabel", nvn_body_noop },
+    { "nvnSamplerGetDebugID", nvn_body_queue_get_zero },
+    { "nvnSamplerPoolSetDebugLabel", nvn_body_noop },
+    { "nvnSyncSetDebugLabel", nvn_body_noop },
+    { "nvnWindowBuilderSetNativeWindow", nvn_body_noop },
+    { "nvnWindowBuilderGetNativeWindow", nvn_body_queue_get_zero },
+    { "nvnWindowBuilderGetDevice", nvn_body_queue_get_zero },
+    { "nvnWindowGetNativeWindow", nvn_body_queue_get_zero },
+    { "nvnWindowSetCrop", nvn_body_window_set_crop },
+    { "nvnWindowGetCrop", nvn_body_window_get_crop },
+    { "nvnWindowSetDebugLabel", nvn_body_noop },
+    { "nvnCommandBufferSetDebugLabel", nvn_body_noop },
+    { "nvnCommandBufferPushDebugGroup", nvn_body_noop },
+    { "nvnCommandBufferPushDebugGroupStatic", nvn_body_noop },
+    { "nvnCommandBufferPushDebugGroupDynamic", nvn_body_noop },
+    { "nvnCommandBufferPopDebugGroup", nvn_body_noop },
+    { "nvnCommandBufferPopDebugGroupId", nvn_body_noop },
+    { "nvnCommandBufferInsertDebugMarker", nvn_body_noop },
+    { "nvnCommandBufferInsertDebugMarkerStatic", nvn_body_noop },
+    { "nvnCommandBufferInsertDebugMarkerDynamic", nvn_body_noop },
+    { "nvnCommandBufferSetMemoryCallback", nvn_body_noop },
+    { "nvnCommandBufferSetMemoryCallbackData", nvn_body_noop },
+    { "nvnCommandBufferSetCommandMemoryCallbackEnabled", nvn_body_noop },
+    { "nvnCommandBufferSetShaderScratchMemory", nvn_body_noop },
 };
 static void nvn_start(void);
 static NvnFunction function_of(const char *name);
@@ -852,6 +1172,204 @@ uint64_t nvn_buffer_size(uint64_t buffer)
 
 static void nvn_start(void);
 static NvnFunction function_of(const char *name);
+
+/* ---- guest AArch64 thunk dispatcher ---- */
+#define NVN_GUEST_BASE 0x300000000ULL
+
+extern uint64_t g_guest_base;
+
+static inline uint64_t nvn_g2h(uint64_t gaddr)
+{
+    if (!gaddr || gaddr >= 0x1400000000ULL)
+        return gaddr;
+    return (uint64_t)(uintptr_t)((uint8_t *)(uintptr_t)g_guest_base + gaddr);
+}
+
+static inline uint64_t nvn_h2g(uint64_t haddr)
+{
+    if (!haddr)
+        return 0;
+    uint64_t g = haddr - g_guest_base;
+    if (g < 0x1400000000ULL)
+        return g;
+    return haddr;
+}
+
+uint64_t nvn_guest_proc_address(const char *name)
+{
+    if (!name)
+        return 0;
+    nvn_start();
+    for (uint32_t i = 0; i < NVN_NAME_COUNT; i++) {
+        if (strcmp(nvn_names[i], name) == 0)
+            return NVN_GUEST_BASE + (uint64_t)i;
+    }
+    if (g_missing_count < MAX_MISSING) {
+        snprintf(g_missing[g_missing_count], sizeof g_missing[0], "%s", name);
+        g_missing_count++;
+    }
+    return 0;
+}
+
+static unsigned nvn_ptr_mask(const char *name)
+{
+    /* bit k = 1 means argument a[k] is a guest pointer */
+    unsigned m = 1u; /* a0 is almost always 'this' */
+    if (strstr(name, "Initialize") && strcmp(name, "nvnDeviceInitialize") == 0) return 0x3;
+    if (strstr(name, "Initialize")) return 0x3; /* (obj, builder/device/pool) */
+    if (strstr(name, "SetDevice")) return 0x3;
+    if (strstr(name, "SetStorage")) return 0x3;
+    if (strstr(name, "SetQueueMemory")) return 0x3;
+    if (strstr(name, "SetDebugLabel")) return 0x3;
+    if (strcmp(name, "nvnDeviceGetInteger") == 0) return 0x5; /* (dev, pname, out*) */
+    if (strcmp(name, "nvnWindowAcquireTexture") == 0) return 0x7; /* (win, sync, out_idx*) */
+    if (strcmp(name, "nvnQueueAcquireTexture") == 0) return 0x7;
+    if (strcmp(name, "nvnQueueSubmitCommands") == 0) return 0x5; /* (q, n, handles*) */
+    if (strcmp(name, "nvnQueueFenceSync") == 0) return 0x3;
+    if (strcmp(name, "nvnQueueWaitSync") == 0) return 0x3;
+    if (strcmp(name, "nvnCommandBufferAddCommandMemory") == 0) return 0x3;
+    if (strcmp(name, "nvnCommandBufferAddControlMemory") == 0) return 0x3;
+    if (strcmp(name, "nvnCommandBufferClearColor") == 0 ||
+        strcmp(name, "nvnCommandBufferClearColori") == 0 ||
+        strcmp(name, "nvnCommandBufferClearColorui") == 0) return 0x5;
+    if (strcmp(name, "nvnCommandBufferBindProgram") == 0) return 0x3;
+    if (strcmp(name, "nvnCommandBufferBindVertexAttribState") == 0 ||
+        strcmp(name, "nvnCommandBufferBindVertexStreamState") == 0) return 0x5;
+    if (strncmp(name, "nvnCommandBufferBind", 20) == 0 && strstr(name, "State")) return 0x3;
+    if (strcmp(name, "nvnCommandBufferBindTexturePool") == 0 ||
+        strcmp(name, "nvnCommandBufferBindSamplerPool") == 0) return 0x3;
+    if (strcmp(name, "nvnCommandBufferCallCommands") == 0 ||
+        strcmp(name, "nvnCommandBufferCopyCommands") == 0) return 0x5;
+    if (strcmp(name, "nvnCommandBufferFenceSync") == 0 ||
+        strcmp(name, "nvnCommandBufferWaitSync") == 0) return 0x3;
+    if (strcmp(name, "nvnTexturePoolRegisterTexture") == 0 ||
+        strcmp(name, "nvnTexturePoolRegisterImage") == 0) return 0xD; /* (pool, id, tex*, view*) */
+    if (strcmp(name, "nvnSamplerPoolRegisterSampler") == 0 ||
+        strcmp(name, "nvnSamplerPoolRegisterSamplerBuilder") == 0) return 0x5; /* (pool, id, obj_or_builder*) */
+    if (strcmp(name, "nvnProgramSetShaders") == 0 ||
+        strcmp(name, "nvnProgramSetShadersExt") == 0) return 0x5;
+    if (strcmp(name, "nvnDeviceInstallDebugCallback") == 0) return 0x1;
+    if (strcmp(name, "nvnWindowSetCrop") == 0) return 0x1;
+    if (strcmp(name, "nvnWindowGetCrop") == 0) return 0x3;
+    if (strcmp(name, "nvnTextureBuilderSetPackagedTextureLayout") == 0 ||
+        strcmp(name, "nvnTextureBuilderGetPackagedTextureLayout") == 0 ||
+        strcmp(name, "nvnTextureBuilderSetPackagedTextureData") == 0 ||
+        strcmp(name, "nvnTextureBuilderGetSwizzle") == 0) return 0x3;
+    if (strcmp(name, "nvnCommandBufferSetViewports") == 0 ||
+        strcmp(name, "nvnCommandBufferSetScissors") == 0 ||
+        strcmp(name, "nvnCommandBufferSetDepthRanges") == 0 ||
+        strcmp(name, "nvnCommandBufferBindVertexBuffers") == 0) return 0x9;
+    if (strcmp(name, "nvnCommandBufferSetBlendColor") == 0 ||
+        strcmp(name, "nvnCommandBufferBindBlendState") == 0 ||
+        strcmp(name, "nvnCommandBufferBindColorState") == 0 ||
+        strcmp(name, "nvnCommandBufferSetTexturePool") == 0 ||
+        strcmp(name, "nvnCommandBufferSetSamplerPool") == 0) return 0x3;
+    if (strcmp(name, "nvnCommandBufferBindUniformBuffers") == 0 ||
+        strcmp(name, "nvnCommandBufferBindStorageBuffers") == 0 ||
+        strcmp(name, "nvnCommandBufferBindTextures") == 0) return 0x11;
+    if (strcmp(name, "nvnCommandBufferUpdateUniformBuffer") == 0) return 0x21;
+    if (strcmp(name, "nvnCommandBufferSetRenderTargets") == 0) return 0x3d;
+    if (strcmp(name, "nvnCommandBufferCopyBufferToTexture") == 0) return 0x1d;
+    if (strcmp(name, "nvnCommandBufferCopyTextureToBuffer") == 0) return 0x0f;
+    if (strcmp(name, "nvnCommandBufferCopyTextureToTexture") == 0) return 0x7f;
+    return m;
+}
+
+static int nvn_returns_ptr(const char *name)
+{
+    if (strcmp(name, "nvnMemoryPoolMap") == 0 || strcmp(name, "nvnBufferMap") == 0)
+        return 1;
+    if (strstr(name, "GetDevice") || strstr(name, "GetMemory") ||
+        strstr(name, "GetMemoryPool") || strstr(name, "GetTexture") ||
+        strstr(name, "GetNativeWindow")) {
+        if (!strstr(name, "Size") && !strstr(name, "Offset") && !strstr(name, "Count") &&
+            !strstr(name, "Num") && !strstr(name, "Handle"))
+            return 1;
+    }
+    return 0;
+}
+
+static unsigned g_ptr_mask_cache[NVN_NAME_COUNT];
+static uint8_t  g_ret_ptr_cache[NVN_NAME_COUNT];
+static int      g_dispatch_cache_ready = 0;
+
+void nvn_guest_dispatch(void *ctx, uint64_t addr)
+{
+    typedef struct { uint64_t x[31]; } GuestRegs;
+    GuestRegs *c = (GuestRegs *)ctx;
+    uint32_t idx = (uint32_t)(addr - NVN_GUEST_BASE);
+    if (idx >= NVN_NAME_COUNT) {
+        c->x[0] = 0;
+        return;
+    }
+    nvn_start();
+    if (!g_dispatch_cache_ready) {
+        for (uint32_t i = 0; i < NVN_NAME_COUNT; i++) {
+            g_ptr_mask_cache[i] = nvn_ptr_mask(nvn_names[i]);
+            g_ret_ptr_cache[i]  = (uint8_t)nvn_returns_ptr(nvn_names[i]);
+        }
+        g_dispatch_cache_ready = 1;
+    }
+    const char *name = nvn_names[idx];
+    if (strcmp(name, "nvnBootstrapLoader") == 0 || strcmp(name, "nvnBootstrapLoaderInternal") == 0) {
+        c->x[0] = nvn_guest_proc_address(c->x[0] ? (const char *)(uintptr_t)nvn_g2h(c->x[0]) : NULL);
+        return;
+    }
+    if (strcmp(name, "nvnDeviceGetProcAddress") == 0) {
+        c->x[0] = nvn_guest_proc_address(c->x[1] ? (const char *)(uintptr_t)nvn_g2h(c->x[1]) : NULL);
+        return;
+    }
+    if (strcmp(name, "nvnWindowBuilderSetTextures") == 0) {
+        void *builder = (void *)(uintptr_t)nvn_g2h(c->x[0]);
+        int32_t count = (int32_t)c->x[1];
+        void *host_tex[16] = {0};
+        if (c->x[2] && count > 0) {
+            const uint64_t *garr = (const uint64_t *)(uintptr_t)nvn_g2h(c->x[2]);
+            int n = count < 16 ? count : 16;
+            for (int i = 0; i < n; i++)
+                host_tex[i] = (void *)(uintptr_t)nvn_g2h(garr[i]);
+        }
+        nvn_obj_window_builder_set_textures(builder, count, host_tex);
+        c->x[0] = 0;
+        return;
+    }
+    static int s_trace_font_ubo = -1;
+    if (s_trace_font_ubo < 0) s_trace_font_ubo = (getenv("TRACE_FONT_UBO") != NULL) ? 1 : 0;
+    if (s_trace_font_ubo && strcmp(name, "nvnCommandBufferBindUniformBuffer") == 0 && c->x[1] == 0 && c->x[2] == 0 &&
+        c->x[4] == 192) {
+        static int s_tr = 0;
+        if (s_tr < 10) {
+            s_tr++;
+            uint64_t fp = c->x[29], lr1 = 0, lr2 = 0, lr3 = 0;
+            if (fp > 0x10000000ULL && fp < 0x1400000000ULL) {
+                uint64_t *p = (uint64_t *)(uintptr_t)nvn_g2h(fp);
+                lr1 = p[1]; fp = p[0];
+                if (fp > 0x10000000ULL && fp < 0x1400000000ULL) {
+                    p = (uint64_t *)(uintptr_t)nvn_g2h(fp);
+                    lr2 = p[1]; fp = p[0];
+                    if (fp > 0x10000000ULL && fp < 0x1400000000ULL) {
+                        p = (uint64_t *)(uintptr_t)nvn_g2h(fp);
+                        lr3 = p[1];
+                    }
+                }
+            }
+            fprintf(stderr, "[TRACE_UBO sz=%llu] lr=0x%llx -> 0x%llx -> 0x%llx -> 0x%llx\n",
+                    (unsigned long long)c->x[4], (unsigned long long)c->x[30],
+                    (unsigned long long)lr1, (unsigned long long)lr2, (unsigned long long)lr3);
+        }
+    }
+    typedef uint64_t (*NvnBodyFn)(uint64_t, uint64_t, uint64_t, uint64_t,
+                                  uint64_t, uint64_t, uint64_t, uint64_t);
+    NvnBodyFn fn = (NvnBodyFn)g_functions[idx];
+    unsigned mask = g_ptr_mask_cache[idx];
+    uint64_t a[8];
+    for (int i = 0; i < 8; i++)
+        a[i] = ((mask >> i) & 1u) ? nvn_g2h(c->x[i]) : c->x[i];
+    uint64_t ret = fn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+    if (g_ret_ptr_cache[idx])
+        ret = nvn_h2g(ret);
+    c->x[0] = ret;
+}
 
 /* ---- the loader ---- */
 

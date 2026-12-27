@@ -104,6 +104,11 @@ uint32_t nnhid_led(uint32_t player);
 /* Whether a vibration is allowed. */
 int nnhid_vibration_permitted(void);
 
+/* Debug shortcut (DEBUG_SPIN=1 env var or F9 hotkey) to fast-forward to Spin Minigames (md612). */
+int  nn_debug_spin_active(void);
+void nn_debug_spin_notify_sq502(void);
+void nn_debug_spin_notify_md612(void);
+
 #ifdef __cplusplus
 }
 #endif

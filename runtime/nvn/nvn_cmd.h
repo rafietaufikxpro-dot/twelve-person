@@ -279,12 +279,12 @@ void nvn_cmd_clear_color(void *cmd, int32_t index, const float *color, uint32_t 
 void nvn_cmd_clear_colori(void *cmd, int32_t index, const int32_t *color, uint32_t mask);
 void nvn_cmd_clear_colorui(void *cmd, int32_t index, const uint32_t *color, uint32_t mask);
 void nvn_cmd_clear_depth_stencil(void *cmd, float depth, uint32_t depth_mask, int32_t stencil, uint32_t stencil_mask);
-void nvn_cmd_clear_buffer(void *cmd, uint64_t buffer, uint64_t offset, uint64_t size, uint32_t value);
-void nvn_cmd_copy_buffer_to_buffer(void *cmd, uint64_t src, uint64_t dst, uint64_t src_off, uint64_t dst_off, uint64_t size);
+void nvn_cmd_clear_buffer(void *cmd, uint64_t buffer, uint64_t size, uint32_t value);
+void nvn_cmd_copy_buffer_to_buffer(void *cmd, uint64_t src, uint64_t dst, uint64_t size, uint32_t flags);
 void nvn_cmd_copy_buffer_to_texture(void *cmd, uint64_t src, uint64_t dst, const void *copy_region);
 void nvn_cmd_copy_texture_to_buffer(void *cmd, uint64_t src, uint64_t dst, const void *copy_region);
-void nvn_cmd_copy_texture_to_texture(void *cmd, uint64_t src, uint64_t dst, const void *src_region, const void *dst_region);
-void nvn_cmd_update_uniform_buffer(void *cmd, uint64_t buffer, uint64_t offset, size_t size, const void *data);
+void nvn_cmd_copy_texture_to_texture(void *cmd, uint64_t src, uint64_t src_view, const void *src_region, uint64_t dst, uint64_t dst_view, const void *dst_region, int32_t flags);
+void nvn_cmd_update_uniform_buffer(void *cmd, uint64_t buffer, uint64_t buffer_size, int64_t update_offset, uint64_t update_size, const void *data);
 void nvn_cmd_barrier(void *cmd, uint32_t barrier_flags);
 
 /* Draws */

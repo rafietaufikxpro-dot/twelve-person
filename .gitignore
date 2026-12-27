@@ -15,13 +15,20 @@ title.keys
 generated/*
 !generated/.gitkeep
 
-# Build
+# Build & dependencies
 build/
+deps/
 out/
 cmake-build-*/
 .vs/
 .idea/
 .vscode/
+
+# Raw debug dumps (shader/texture binary dumps dari game - JANGAN di-commit)
+dump_*.bin
+*.png
+*.mp3
+*.wav
 
 # Python
 __pycache__/

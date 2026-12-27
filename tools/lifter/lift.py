@@ -43,10 +43,10 @@ CONDITION_C = [
     '(c->nzcv & FLAG_V) == 0',                # vc
     '((c->nzcv & FLAG_C) != 0 && (c->nzcv & FLAG_Z) == 0)',    # hi
     '((c->nzcv & FLAG_C) == 0 || (c->nzcv & FLAG_Z) != 0)',     # ls
-    '((c->nzcv & FLAG_N) == (c->nzcv & FLAG_V))',               # ge
-    '((c->nzcv & FLAG_N) != (c->nzcv & FLAG_V))',               # lt
-    '((c->nzcv & FLAG_Z) == 0 && (c->nzcv & FLAG_N) == (c->nzcv & FLAG_V))',   # gt
-    '((c->nzcv & FLAG_Z) != 0 || (c->nzcv & FLAG_N) != (c->nzcv & FLAG_V))',   # le
+    '(!(c->nzcv & FLAG_N) == !(c->nzcv & FLAG_V))',               # ge
+    '(!(c->nzcv & FLAG_N) != !(c->nzcv & FLAG_V))',               # lt
+    '((c->nzcv & FLAG_Z) == 0 && !(c->nzcv & FLAG_N) == !(c->nzcv & FLAG_V))',   # gt
+    '((c->nzcv & FLAG_Z) != 0 || !(c->nzcv & FLAG_N) != !(c->nzcv & FLAG_V))',   # le
     '1',                                      # al
     '1',                                      # nv
 ]
@@ -127,8 +127,21 @@ class Lifter:
         """Return the C statement for one instruction, or None for a no-op."""
         m = ins.mnemonic
 
-        if m == 'nop':
+        # hints and barriers: one host thread runs the guest, so ordering and
+        # prefetching change nothing the lifted code can see
+        if m in ('nop', 'prfm', 'prfum', 'dmb', 'dsb', 'isb', 'sev', 'sevl', 'wfe',
+                 'wfi', 'yield', 'clrex', 'hint', 'bti', 'csdb', 'esb', 'psb',
+                 'dc', 'ic'):
             return None
+
+        if m == 'extr':
+            return self.lift_extr(ins, fn)
+
+        if m in ('adc', 'adcs', 'sbc', 'sbcs', 'ngc', 'ngcs'):
+            return self.lift_adc(ins, fn)
+
+        if m in ('ldxp', 'ldaxp', 'stxp', 'stlxp'):
+            return self.lift_atomic_pair(ins, fn)
 
         if m.startswith('crc32'):
             return self.lift_crc32(ins)
@@ -169,6 +182,18 @@ class Lifter:
             return ('c->v[%d] = c->v[%d];\nc->vh[%d] = 0;'
                     % (ins.fp_rd, ins.fp_rn, ins.fp_rd))
 
+        if m == 'insvec':
+            sz = ins.fp_size or 32
+            dl = ins.fp_lane or 0
+            sl = ins.imm or 0
+            if ins.fp_kind in ('b', 'h', 's', 'd'):
+                return ('c->v[%d] = vecq_get_lane(&c->v[%d], &c->vh[%d], %d, %d);\n'
+                        'c->vh[%d] = 0;'
+                        % (ins.fp_rd, ins.fp_rn, ins.fp_rn, sz, sl, ins.fp_rd))
+            return ('vecq_ins_lane(&c->v[%d], &c->vh[%d], '
+                    'vecq_get_lane(&c->v[%d], &c->vh[%d], %d, %d), %d, %d);'
+                    % (ins.fp_rd, ins.fp_rd, ins.fp_rn, ins.fp_rn, sz, sl, sz, dl))
+
         if m == 'inslane':
             # a move of one lane into a vector register, in either half of it
             return ('vecq_ins_lane(&c->v[%d], &c->vh[%d], (uint64_t)%s, %d, %d);'
@@ -178,7 +203,7 @@ class Lifter:
         if m == 'cmp':
             return self.lift_cmp(ins, fn)
 
-        if m in ('adds', 'subs', 'ands', 'ccmn', 'cmn'):
+        if m in ('adds', 'subs', 'ands', 'cmn'):
             return self.lift_flags(ins, fn)
 
         if m == 'clrex':
@@ -209,10 +234,13 @@ class Lifter:
         if m in ('ubfx', 'sbfx', 'ubfiz', 'sbfiz', 'bfi', 'bfxil'):
             return self.lift_bitfield(ins, fn)
 
-        if m in ('ldar', 'ldarb', 'ldarh', 'stlr', 'strb', 'strh',
+        if m in ('ldar', 'ldarb', 'ldarh', 'stlr', 'stlrb', 'stlrh',
                  'ldaxr', 'ldaxrb', 'ldaxrh', 'stlxr', 'stlxrb', 'stlxrh',
                  'ldxr', 'ldxrb', 'ldxrh', 'stxr', 'stxrb', 'stxrh'):
             return self.lift_atomic(ins, fn)
+
+        if m in ('mrs', 'msr'):
+            return self.lift_sysreg(ins, fn)
 
         if m in ('lsl', 'lsr', 'asr', 'ror'):
             return self.lift_shift(ins, fn)
@@ -325,6 +353,32 @@ class Lifter:
 
         raise Unsupported('cannot lift %r at 0x%x' % (ins.mnemonic, ins.address))
 
+    def _shift_ext_expr(self, expr, ins):
+        """Apply register extend (uxtb..sxtw) and shift (lsl/lsr/asr/ror) to an operand."""
+        if ins.ext == 1:        # ARM64_EXT_UXTB
+            expr = '(uint64_t)(uint8_t)%s' % expr
+        elif ins.ext == 2:      # ARM64_EXT_UXTH
+            expr = '(uint64_t)(uint16_t)%s' % expr
+        elif ins.ext == 3:      # ARM64_EXT_UXTW
+            expr = '(uint64_t)(uint32_t)%s' % expr
+        elif ins.ext == 5:      # ARM64_EXT_SXTB
+            expr = '(uint64_t)(int64_t)(int8_t)%s' % expr
+        elif ins.ext == 6:      # ARM64_EXT_SXTH
+            expr = '(uint64_t)(int64_t)(int16_t)%s' % expr
+        elif ins.ext == 7:      # ARM64_EXT_SXTW
+            expr = '(uint64_t)(int64_t)(int32_t)%s' % expr
+        if ins.shift:
+            if ins.shift_type == 'ror':
+                expr = 'rotate_%s(%s, %d)' % ('64' if ins.width == 64 else '32',
+                                              expr, ins.shift)
+            elif ins.shift_type == 'asr':
+                st = 'int64_t' if ins.width == 64 else 'int32_t'
+                expr = '((%s)%s >> %d)' % (st, expr, ins.shift)
+            else:
+                expr = '(%s %s %d)' % (expr, C_SHIFT[ins.shift_type or 'lsl'],
+                                       ins.shift)
+        return expr
+
     def lift_addsub(self, ins, fn):
         t = self.type_for(ins.width)
         rd = self.store(ins.rd, ins.width)
@@ -334,22 +388,15 @@ class Lifter:
             # the stack pointer: the value is an address, and the address the guest
             # uses is not the host's, so it is translated back
             if ins.rm is not None:
+                rm = self._shift_ext_expr(self.reg(ins.rm, ins.width), ins)
                 value = '(%s %s %s)' % (self.reg(ins.rn, ins.width),
-                                        C_OP[ins.mnemonic], self.reg(ins.rm, ins.width))
+                                        C_OP[ins.mnemonic], rm)
             else:
                 value = '(%s %s %s)' % (self.reg(ins.rn, ins.width),
                                         C_OP[ins.mnemonic], self.imm(ins.imm))
             return '%s = (uint64_t)(%s);' % (rd, value)
         if ins.rm is not None:
-            rm = self.reg(ins.rm, ins.width)
-            if ins.shift:
-                if ins.shift_type == 'ror':
-                    # C has no rotate operator, so the runtime does it
-                    rm = 'rotate_%s(%s, %d)' % ('64' if ins.width == 64 else '32',
-                                                rm, ins.shift)
-                else:
-                    rm = '(%s %s %d)' % (rm, C_SHIFT[ins.shift_type or 'lsl'],
-                                         ins.shift)
+            rm = self._shift_ext_expr(self.reg(ins.rm, ins.width), ins)
             value = '(%s %s %s)' % (self.reg(ins.rn, ins.width), C_OP[ins.mnemonic], rm)
         else:
             value = '(%s %s %s)' % (self.reg(ins.rn, ins.width), C_OP[ins.mnemonic],
@@ -370,7 +417,7 @@ class Lifter:
         overflow and the flags of a compare are not the flags of a subtraction.
         """
         if ins.rm is not None:
-            rhs = self.reg(ins.rm, ins.width)
+            rhs = self._shift_ext_expr(self.reg(ins.rm, ins.width), ins)
         else:
             rhs = self.imm(ins.imm)
         t = self.type_for(ins.width)
@@ -379,28 +426,27 @@ class Lifter:
             t, self.reg(ins.rn, ins.width), t, rhs)
 
     def lift_flags(self, ins, fn):
-        """A form that sets the condition flags (adds, subs, ands, ccmn)."""
-        op = {'adds': '+', 'subs': '-', 'ands': '&', 'ccmn': '+',
+        """A form that sets the condition flags (adds, subs, ands, cmn)."""
+        op = {'adds': '+', 'subs': '-', 'ands': '&',
               'cmn': '+'}.get(ins.mnemonic, '+')
+        lhs = self.reg(ins.rn, ins.width)
         if ins.rm is not None:
-            rhs = self.reg(ins.rm, ins.width)
+            rhs = self._shift_ext_expr(self.reg(ins.rm, ins.width), ins)
         else:
             rhs = self.imm(ins.imm)
         t = self.type_for(ins.width)
-        value = '(%s %s %s)' % (self.reg(ins.rn, ins.width), op, rhs)
+        value = '(%s %s %s)' % (lhs, op, rhs)
         rd = self.store(ins.rd, ins.width)
+        width = '64' if ins.width == 64 else '32'
         lines = []
+        if ins.mnemonic in ('ands', 'tst'):
+            lines.append('c->nzcv = flags_test_%s((%s)%s);' % (width, t, value))
+        elif ins.mnemonic in ('adds', 'cmn'):
+            lines.append('c->nzcv = flags_add_%s((%s)%s, (%s)%s);' % (width, t, lhs, t, rhs))
+        else:
+            lines.append('c->nzcv = flags_set_%s((%s)%s, (%s)%s);' % (width, t, lhs, t, rhs))
         if rd is not None and ins.mnemonic != 'cmn':
             lines.append('%s = (%s)%s;' % (rd, t, value))
-        if ins.mnemonic == 'cmn':
-            value = '(0 - %s)' % value
-        width = '64' if ins.width == 64 else '32'
-        if ins.mnemonic == 'tst':
-            # the test sets the flags of one value; there is no second one
-            lines.append('c->nzcv = flags_test_%s((%s)(%s));' % (width, t, value))
-        else:
-            lines.append('c->nzcv = flags_set_%s((%s)(%s), (%s)(%s));'
-                         % (width, t, value, t, value))
         return '\n'.join(lines)
 
     def lift_csel(self, ins, fn):
@@ -408,33 +454,31 @@ class Lifter:
         rd = self.store(ins.rd, ins.width)
         if rd is None:
             return None
-        if ins.rm is not None:
-            other = self.reg(ins.rm, ins.width)
-        else:
-            other = '0'
+        other = self.reg(ins.rm, ins.width) if ins.rm is not None else '0'
         if ins.mnemonic == 'csinc':
-            # the one that adds one
-            other = '(%s + 1)' % self.reg(ins.rn, ins.width)
+            other = '(%s + 1)' % other
         elif ins.mnemonic == 'csinv':
-            other = '(~%s)' % self.reg(ins.rn, ins.width)
+            other = '(~%s)' % other
         elif ins.mnemonic == 'csneg':
-            other = '(0 - %s)' % self.reg(ins.rn, ins.width)
+            other = '(0 - %s)' % other
         return '%s = (%s)(%s ? %s : %s);' % (rd, self.type_for(ins.width),
                                              CONDITION_C[ins.cond],
                                              self.reg(ins.rn, ins.width),
                                              other)
 
     def lift_ccmp(self, ins, fn):
-        """The compare that only happens when the condition holds."""
+        """The compare that only happens when the condition holds; else loads #nzcv."""
+        lhs = self.reg(ins.rn, ins.width)
         if ins.rm is not None:
             rhs = self.reg(ins.rm, ins.width)
         else:
             rhs = self.imm(ins.imm)
         t = self.type_for(ins.width)
         width = '64' if ins.width == 64 else '32'
-        value = '(%s - %s)' % (self.reg(ins.rn, ins.width), rhs)
-        return ('if (%s) c->nzcv = flags_set_%s((%s)%s, (%s)%s);'
-                % (CONDITION_C[ins.cond], width, t, value, t, value))
+        helper = 'flags_add_%s' if ins.mnemonic == 'ccmn' else 'flags_set_%s'
+        nzcv = ((ins.extra or 0) & 0xF) << 60
+        return ('if (%s) c->nzcv = %s((%s)%s, (%s)%s); else c->nzcv = 0x%xULL;'
+                % (CONDITION_C[ins.cond], helper % width, t, lhs, t, rhs, nzcv))
 
     def lift_ext(self, ins, fn):
         """The bytes of one register taken from another."""
@@ -473,20 +517,28 @@ class Lifter:
     def lift_atomic(self, ins, fn):
         """An atomic or acquire/release load or store.
 
-        The exclusive forms also write a status register, saying whether the access
-        went through; the runtime runs one thread at a time, so it always does.
+        Exclusive load/store pairs (ldxr/ldaxr -> stxr/stlxr) use real C11 atomic
+        compare-exchange via excl_ld*/excl_st* so multi-threaded SDK locks and
+        allocators are thread-safe.
         """
         addr = self.address_expr(ins)
         mt = self.mem_type(ins)
+        bits = {'uint8_t': 8, 'uint16_t': 16, 'uint32_t': 32, 'uint64_t': 64}[mt]
+        is_excl = 'x' in ins.mnemonic
         status = self.dst(ins.rm, ins.width) if ins.rm is not None else None
         if ins.mnemonic.startswith('st'):
             # a store from the zero register stores zeros
             src = '0' if self.dst(ins.rd, ins.width) is None else self.reg(ins.rd, ins.width)
+            if is_excl:
+                call = 'excl_st%d((void *)(%s), (%s)%s)' % (bits, addr, mt, src)
+                if status is not None:
+                    return '%s = %s;' % (status, call)
+                return '(void)%s;' % call
             lines = ['*(%s *)(%s) = (%s)%s;' % (mt, addr, mt, src)]
             if status is not None:
                 lines.append('%s = 0;' % status)
             return '\n'.join(lines)
-        value = '*(const %s *)(%s)' % (mt, addr)
+        value = ('excl_ld%d((const void *)(%s))' % (bits, addr)) if is_excl else ('*(const %s *)(%s)' % (mt, addr))
         dst = self.dst(ins.rd, ins.width)
         if dst is None:
             # a load into the zero register still accesses the memory, but the value
@@ -497,6 +549,95 @@ class Lifter:
         if status is not None:
             lines.append('%s = 0;' % status)
         return '\n'.join(lines)
+
+    def lift_atomic_pair(self, ins, fn):
+        """An exclusive load or store of a pair of registers (ldxp, ldaxp, stxp, stlxp)."""
+        addr = self.address_expr(ins)
+        mt = self.mem_type(ins)
+        step = 8 if ins.width == 64 else 4
+        if ins.mnemonic.startswith('st'):
+            v1 = '0' if self.dst(ins.rd, ins.width) is None else self.reg(ins.rd, ins.width)
+            v2 = '0' if self.dst(ins.rm, ins.width) is None else self.reg(ins.rm, ins.width)
+            lines = ['*(%s *)(%s) = (%s)%s;' % (mt, addr, mt, v1),
+                     '*(%s *)(%s + %d) = (%s)%s;' % (mt, addr, step, mt, v2)]
+            status = self.dst(ins.extra, 32) if ins.extra is not None else None
+            if status is not None:
+                lines.append('%s = 0;' % status)
+            return '\n'.join(lines)
+        t = self.type_for(ins.width)
+        d1 = self.dst(ins.rd, ins.width)
+        d2 = self.dst(ins.rm, ins.width)
+        lines = []
+        if d1 is not None:
+            lines.append('%s = (%s)*(const %s *)(%s);' % (d1, t, mt, addr))
+        if d2 is not None:
+            lines.append('%s = (%s)*(const %s *)(%s + %d);' % (d2, t, mt, addr, step))
+        return '\n'.join(lines) or None
+
+    def lift_extr(self, ins, fn):
+        """Extract a register from a pair of concatenated registers (extr)."""
+        rd = self.store(ins.rd, ins.width)
+        if rd is None:
+            return None
+        t = self.type_for(ins.width)
+        lsb = (ins.imm or 0) & (ins.width - 1)
+        rm = self.reg(ins.rm, ins.width)
+        if lsb == 0:
+            return '%s = (%s)%s;' % (rd, t, rm)
+        rn = self.reg(ins.rn, ins.width)
+        return '%s = (%s)(((%s)%s << %d) | ((%s)%s >> %d));' % (
+            rd, t, t, rn, ins.width - lsb, t, rm, lsb)
+
+    def lift_adc(self, ins, fn):
+        """An add or subtract with the carry flag (adc, adcs, sbc, sbcs, ngc, ngcs)."""
+        m = ins.mnemonic
+        t = self.type_for(ins.width)
+        w = '64' if ins.width == 64 else '32'
+        a = '0' if m.startswith('ngc') else self.reg(ins.rn, ins.width)
+        b = self.reg(ins.rm, ins.width)
+        rd = self.store(ins.rd, ins.width)
+        if m.endswith('s'):
+            helper = 'adc_flags_%s' if m.startswith('adc') else 'sbc_flags_%s'
+            call = '%s((%s)%s, (%s)%s, &c->nzcv)' % (helper % w, t, a, t, b)
+            if rd is None:
+                return '(void)%s;' % call
+            return '%s = (%s)%s;' % (rd, t, call)
+        if rd is None:
+            return None
+        if m == 'adc':
+            return '%s = (%s)(%s + %s + ((c->nzcv & FLAG_C) != 0 ? 1 : 0));' % (rd, t, a, b)
+        return '%s = (%s)(%s - %s - ((c->nzcv & FLAG_C) != 0 ? 0 : 1));' % (rd, t, a, b)
+
+    def lift_sysreg(self, ins, fn):
+        """The thread pointer, which is how the guest reaches its thread-local data.
+
+        One thread runs the guest, so the block the system register names is a single
+        one the runtime owns, not one per host thread.
+        """
+        # the counter, the cache type, the floating-point control and status
+        readers = {'cntpct_el0': 'guest_tick()', 'cntvct_el0': 'guest_tick()',
+                   'cntfrq_el0': '19200000ULL', 'ctr_el0': '0x8444c004ULL',
+                   'fpcr': 'guest_get_fpcr()', 'fpsr': 'guest_get_fpsr()'}
+        writers = {'fpcr': 'guest_set_fpcr', 'fpsr': 'guest_set_fpsr'}
+        if ins.sysreg in readers or ins.sysreg in writers:
+            if ins.mnemonic == 'mrs':
+                if ins.sysreg not in readers:
+                    raise Unsupported('mrs of %s' % ins.sysreg)
+                dst = self.store(ins.rd)
+                if dst is None:
+                    return None
+                return '%s = (uint64_t)%s;' % (dst, readers[ins.sysreg])
+            if ins.sysreg not in writers:
+                raise Unsupported('msr of %s' % ins.sysreg)
+            return '%s(%s);' % (writers[ins.sysreg], self.reg(ins.rd))
+        if ins.sysreg not in ('tpidrro_el0', 'tpidr_el0'):
+            raise Unsupported('%s of %s' % (ins.mnemonic, ins.sysreg))
+        if ins.mnemonic == 'mrs':
+            dst = self.store(ins.rd)
+            if dst is None:
+                return 'guest_thread_pointer();'
+            return '%s = guest_thread_pointer();' % dst
+        return 'guest_set_thread_pointer(%s);' % self.reg(ins.rd)
 
     def lift_mul_long(self, ins, fn):
         """The multiply with a long accumulator: the sources are 32-bit, the result 64."""
@@ -510,21 +651,39 @@ class Lifter:
         b = src % self.reg(ins.rm, 32)
         acc = self.reg(ins.extra, 64) if ins.extra is not None else '0'
         op = '-' if sub else '+'
-        return '%s = (uint64_t)((%s * %s) %s %s);' % (rd, a, b, op, acc)
+        return '%s = (uint64_t)(%s %s (%s * %s));' % (rd, acc, op, a, b)
 
     def lift_logic_flags(self, ins, fn):
-        """The logical forms that only set the flags."""
+        """The logical forms (tst, mvn)."""
         if ins.mnemonic == 'mvn':
-            value = '(~%s)' % (self.reg(ins.rn, ins.width) if ins.rn is not None
-                               else self.imm(ins.imm))
+            rd = self.store(ins.rd, ins.width)
+            if rd is None:
+                return None
+            src = (self.reg(ins.rn, ins.width) if ins.rn is not None
+                   else self.imm(ins.imm))
+            if ins.shift:
+                if ins.shift_type == 'ror':
+                    src = 'rotate_%s(%s, %d)' % ('64' if ins.width == 64 else '32',
+                                                 src, ins.shift)
+                else:
+                    src = '(%s %s %d)' % (src, C_SHIFT[ins.shift_type or 'lsl'],
+                                          ins.shift)
+            return '%s = (%s)(~%s);' % (rd, self.type_for(ins.width), src)
         elif ins.mnemonic.startswith('neg'):
             value = '(0 - %s)' % (self.reg(ins.rn, ins.width) if ins.rn is not None
                                   else self.imm(ins.imm))
         else:
             # tst: the two values tested against each other
             if ins.rn is not None:
-                value = '(%s & %s)' % (self.reg(ins.rd, ins.width),
-                                       self.reg(ins.rn, ins.width))
+                rhs = self.reg(ins.rn, ins.width)
+                if ins.shift:
+                    if ins.shift_type == 'ror':
+                        rhs = 'rotate_%s(%s, %d)' % ('64' if ins.width == 64 else '32',
+                                                     rhs, ins.shift)
+                    else:
+                        rhs = '(%s %s %d)' % (rhs, C_SHIFT[ins.shift_type or 'lsl'],
+                                              ins.shift)
+                value = '(%s & %s)' % (self.reg(ins.rd, ins.width), rhs)
             else:
                 value = '(%s & %s)' % (self.reg(ins.rd, ins.width), self.imm(ins.imm))
         lines = []
@@ -543,53 +702,60 @@ class Lifter:
         """The negation: the result goes into the register, and only the form with
         the s at the end also sets the flags."""
         rd = self.store(ins.rd, ins.width)
-        if rd is None:
-            return None
-        value = '(0 - %s)' % self.reg(ins.rn, ins.width)
-        lines = ['%s = (%s)%s;' % (rd, self.type_for(ins.width), value)]
+        t = self.type_for(ins.width)
+        src = self.reg(ins.rn, ins.width)
+        value = '(0 - %s)' % src
+        lines = []
         if ins.mnemonic == 'negs':
-            # the flags come from the result compared with itself
             width = '64' if ins.width == 64 else '32'
-            lines.append('c->nzcv = flags_set_%s((%s)(%s), (%s)(%s));'
-                         % (width, value, value, value, value))
-        return '\n'.join(lines)
+            lines.append('c->nzcv = flags_set_%s((%s)0, (%s)%s);' % (width, t, t, src))
+        if rd is not None:
+            lines.append('%s = (%s)%s;' % (rd, t, value))
+        return '\n'.join(lines) or None
 
     def lift_cinc(self, ins, fn):
-        """A conditional increment: add one when the condition holds."""
+        """Conditional increment/negate/invert: transform rn when cond holds."""
         rd = self.store(ins.rd, ins.width)
         if rd is None:
             return None
+        rn = self.reg(ins.rn, ins.width)
         if ins.mnemonic.startswith('cneg'):
-            step = '-1'
+            alt = '(0 - %s)' % rn
         elif ins.mnemonic.startswith('cinv'):
-            step = '~%s' % self.reg(ins.rm, ins.width)
+            alt = '(~%s)' % rn
         else:
-            step = '1'
-        return '%s = (%s)(%s ? (%s + %s) : %s);' % (
-            rd, self.type_for(ins.width), CONDITION_C[ins.cond],
-            self.reg(ins.rn, ins.width), step, self.reg(ins.rn, ins.width))
+            alt = '(%s + 1)' % rn
+        return '%s = (%s)(%s ? %s : %s);' % (
+            rd, self.type_for(ins.width), CONDITION_C[ins.cond], alt, rn)
 
     def lift_bitfield(self, ins, fn):
-        """A bitfield move: extract or insert a run of bits."""
+        """A bitfield move: extract or insert a run of bits (rd, rn, #lsb, #width)."""
         rd = self.store(ins.rd, ins.width)
         if rd is None:
             return None
         t = self.type_for(ins.width)
-        width = ins.imm
-        pos = ins.extra
+        pos = ins.imm or 0
+        width = ins.extra or 0
         mask = ((1 << width) - 1) if width < 64 else 0xffffffffffffffff
-        if ins.mnemonic in ('ubfx', 'sbfx'):
-            value = '((%s >> %d) & 0x%x)' % (self.reg(ins.rn, ins.width), pos, mask)
-            if ins.mnemonic == 'sbfx':
-                value = '((int64_t)(%s << %d)) >> %d' % (value, 64 - width, 64 - width)
-        elif ins.mnemonic in ('ubfiz', 'sbfiz'):
-            value = '((%s & 0x%x) << %d)' % (self.reg(ins.rn, ins.width), mask, pos)
+        rn = self.reg(ins.rn, ins.width)
+        if ins.mnemonic == 'ubfx':
+            value = '(((%s)%s >> %d) & 0x%xULL)' % (t, rn, pos, mask)
+        elif ins.mnemonic == 'sbfx':
+            ext = '(((%s)%s >> %d) & 0x%xULL)' % (t, rn, pos, mask)
+            sh = 64 - width
+            value = '((int64_t)((uint64_t)%s << %d) >> %d)' % (ext, sh, sh)
+        elif ins.mnemonic == 'ubfiz':
+            value = '(((%s)%s & 0x%xULL) << %d)' % (t, rn, mask, pos)
+        elif ins.mnemonic == 'sbfiz':
+            sh = 64 - width
+            sext = '((int64_t)((uint64_t)(%s & 0x%xULL) << %d) >> %d)' % (rn, mask, sh, sh)
+            value = '((uint64_t)%s << %d)' % (sext, pos)
         elif ins.mnemonic == 'bfi':
-            value = '((%s & ~((%s)0x%x << %d)) | ((%s & 0x%x) << %d))' % (
-                rd, t, mask, pos, self.reg(ins.rn, ins.width), mask, pos)
-        else:      # bfxil
-            value = '((%s & ~((%s)0x%x << %d)) | ((%s & 0x%x) << %d))' % (
-                rd, t, mask, pos, self.reg(ins.rn, ins.width), mask, pos)
+            value = '(((%s)%s & ~((%s)0x%xULL << %d)) | (((%s)%s & 0x%xULL) << %d))' % (
+                t, rd, t, mask, pos, t, rn, mask, pos)
+        else:      # bfxil: insert bits [pos+width-1 : pos] of rn into bits [width-1 : 0] of rd
+            value = '(((%s)%s & ~(%s)0x%xULL) | (((%s)%s >> %d) & 0x%xULL))' % (
+                t, rd, t, mask, t, rn, pos, mask)
         return '%s = (%s)%s;' % (rd, t, value)
 
     def _base_of(self, mop):
@@ -631,22 +797,36 @@ class Lifter:
             if imm and not vec[1:]:
                 # a float constant into a vector register
                 k = kind_of(ins.fp_rd)
-                c_type = 'float' if k == 's' else 'double'
                 value = imm[0][1]
-                return '%s = fp_to_%s((%s)%s);' % (dst, k, c_type, value)
-            if gp and not vec[1:]:
-                # a general purpose register to a vector register
+                if k == 'v':
+                    import struct as _st
+                    es = ins.fp_es or 32
+                    cnt = ins.fp_count or (128 // es)
+                    if es == 64:
+                        bits = _st.unpack('<Q', _st.pack('<d', float(value)))[0]
+                    else:
+                        bits = _st.unpack('<I', _st.pack('<f', float(value)))[0]
+                    return 'vecq_dup_gp(&c->v[%d], &c->vh[%d], 0x%xULL, %d, %d);' % (
+                        ins.fp_rd, ins.fp_rd, bits, es, cnt)
+                c_type = 'float' if k == 's' else 'double'
+                return '%s = fp_to_%s((%s)%s); c->vh[%d] = 0;' % (dst, k, c_type, value, ins.fp_rd)
+            if gp and ops and ops[0][0] == 'gp':
+                # a vector register to a general purpose register (e.g. fmov x8, d0)
+                rd = self.store(gp[0][1], ins.width)
+                if rd is None:
+                    return None
+                src = ('c->vh[%d]' % vec[0][2]) if '.d[1]' in ins.text else vreg(vec[0][2])
+                return '%s = (%s)%s;' % (rd, self.type_for(ins.width), src)
+            if gp and ops and ops[0][0] == 'vec':
+                # a general purpose register to a vector register (e.g. fmov d0, x8)
                 src = self.reg(gp[0][1], ins.width)
-                return '%s = (%s)%s;' % (dst, self.type_for(ins.width), src)
-            if gp and vec:
-                # a vector register to a general purpose register
-                src = vreg(vec[0][2])
-                return '%s = (%s)%s;' % (self.reg(gp[0][1], ins.width),
-                                         self.type_for(ins.width), src)
+                if '.d[1]' in ins.text:
+                    return 'c->vh[%d] = (%s)%s;' % (ins.fp_rd, self.type_for(ins.width), src)
+                return '%s = (%s)%s; c->vh[%d] = 0;' % (dst, self.type_for(ins.width), src, ins.fp_rd)
             # a vector register to a vector register
             if len(vec) < 2:
                 raise Unsupported('fmov without a source register')
-            return '%s = %s;' % (dst, vreg(vec[1][2]))
+            return '%s = %s; c->vh[%d] = 0;' % (dst, vreg(vec[1][2]), ins.fp_rd)
 
         if m in ('fcmp', 'fcmpe'):
             a = vreg(ins.fp_rn)
@@ -676,15 +856,30 @@ class Lifter:
         # the convert to float from an integer
         if m in ('scvtf', 'ucvtf'):
             k = kind_of(ins.fp_rd)
-            src = self.reg(gp[0][1], ins.width) if gp else '0'
-            cast = '(double)(int64_t)%s' if m == 'scvtf' else '(double)(uint64_t)%s'
-            return '%s = fp_to_%s(%s);' % (dst, k, cast % src)
+            if gp:
+                src = self.reg(gp[0][1], ins.width)
+                w = ins.width
+            elif len(vec) >= 2:
+                src = vreg(vec[1][2])
+                w = 32 if kind_of(vec[1][2]) == 's' else 64
+            else:
+                src = '0'
+                w = ins.width or 32
+            if m == 'scvtf':
+                int_t = 'int32_t' if w == 32 else 'int64_t'
+            else:
+                int_t = 'uint32_t' if w == 32 else 'uint64_t'
+            return '%s = fp_to_%s((double)(%s)%s); c->vh[%d] = 0;' % (dst, k, int_t, src, ins.fp_rd)
 
         # the convert from float to an integer
         if m in ('fcvtzs', 'fcvtzu', 'fcvtas', 'fcvtau', 'fcvtpu', 'fcvtps',
                  'fcvtms', 'fcvtmu'):
-            k = kind_of(vec[0][2])
-            src = 'fp_%s(%s)' % (k, vreg(vec[0][2]))
+            src_idx = 1 if (not gp and len(vec) >= 2) else 0
+            k = kind_of(vec[src_idx][2])
+            src = 'fp_%s(%s)' % (k, vreg(vec[src_idx][2]))
+            if m in ('fcvtas', 'fcvtau'):
+                round_fn = 'round' if k == 'd' else 'roundf'
+                src = '%s(%s)' % (round_fn, src)
             if m in ('fcvtpu', 'fcvtps'):
                 round_fn = 'ceil' if k == 'd' else 'ceilf'
                 src = '%s(%s)' % (round_fn, src)
@@ -695,10 +890,15 @@ class Lifter:
             signed = m in ('fcvtzs', 'fcvtas', 'fcvtps', 'fcvtms')
             if gp:
                 # the result goes into the general purpose register
+                rd = self.store(gp[0][1], ins.width)
+                if rd is None:
+                    return None
                 cast = 'int64_t' if signed else 'uint64_t'
-                return '%s = (%s)(%s)%s;' % (self.reg(gp[0][1], ins.width),
-                                             self.type_for(ins.width), cast, src)
-            return '%s = fp_to_%s(%s);' % (dst, k, src)
+                return '%s = (%s)(%s)%s;' % (rd, self.type_for(ins.width), cast, src)
+            kd = kind_of(ins.fp_rd)
+            ut = 'uint32_t' if kd == 's' else 'uint64_t'
+            cast = ('int32_t' if kd == 's' else 'int64_t') if signed else ut
+            return '%s = (%s)(%s)%s; c->vh[%d] = 0;' % (dst, ut, cast, src, ins.fp_rd)
 
         # a convert between float sizes
         if m == 'fcvt':
@@ -753,16 +953,25 @@ class Lifter:
                 'pmull', 'pmull2', 'uaddl', 'uaddl2', 'saddl', 'saddl2',
                 'uabdl', 'uabdl2', 'sabdl', 'sabdl2',
                 'smlal', 'smlal2', 'umlal', 'umlal2',
-                'uhadd', 'shadd', 'urhadd', 'srhadd', 'shll', 'shll2', 'fcvtn')
+                'uhadd', 'shadd', 'urhadd', 'srhadd', 'shll', 'shll2', 'fcvtn',
+                'movi', 'mvni')
 
     Q_FP3 = {'fmla': 'VQ_FMLA', 'fmls': 'VQ_FMLS', 'fadd': 'VQ_FADD',
              'fsub': 'VQ_FSUB', 'fmul': 'VQ_FMUL', 'fdiv': 'VQ_FDIV',
              'fmax': 'VQ_FMAX', 'fmin': 'VQ_FMIN', 'fmaxnm': 'VQ_FMAXNM',
-             'fminnm': 'VQ_FMINNM', 'fabd': 'VQ_FABD'}
+             'fminnm': 'VQ_FMINNM', 'fabd': 'VQ_FABD',
+             'frsqrts': 'VQ_FRSQRTS', 'frecps': 'VQ_FRECPS'}
     Q_FP2 = {'fneg': 'VQ_FNEG', 'fabs': 'VQ_FABS', 'fsqrt': 'VQ_FSQRT',
              'frintm': 'VQ_FRINTM', 'frintn': 'VQ_FRINTN', 'frintp': 'VQ_FRINTP',
              'frintz': 'VQ_FRINTZ', 'frinta': 'VQ_FRINTA', 'frintx': 'VQ_FRINTX',
-             'frinti': 'VQ_FRINTI'}
+             'frinti': 'VQ_FRINTI',
+             'frsqrte': 'VQ_FRSQRTE', 'frecpe': 'VQ_FRECPE',
+             'scvtf': 'VQ_SCVTF', 'ucvtf': 'VQ_UCVTF',
+             'fcvtzs': 'VQ_FCVTZS', 'fcvtzu': 'VQ_FCVTZU',
+             'fcvtas': 'VQ_FCVTAS', 'fcvtau': 'VQ_FCVTAU',
+             'fcvtms': 'VQ_FCVTMS', 'fcvtmu': 'VQ_FCVTMU',
+             'fcvtps': 'VQ_FCVTPS', 'fcvtpu': 'VQ_FCVTPU',
+             'fcvtns': 'VQ_FCVTNS', 'fcvtnu': 'VQ_FCVTNU'}
     Q_ADDL = {'uaddl': (0, 0), 'uaddl2': (0, 1), 'saddl': (1, 0), 'saddl2': (1, 1)}
     Q_ABDL = {'uabdl': (0, 0), 'uabdl2': (0, 1), 'sabdl': (1, 0), 'sabdl2': (1, 1)}
     Q_MLAL = {'smlal': (1, 0), 'smlal2': (1, 1), 'umlal': (0, 0), 'umlal2': (0, 1)}
@@ -828,10 +1037,10 @@ class Lifter:
             # purpose ones are w/x and do not take part here
             if not re.match(r'^[vsdhbq]\d', chunk):
                 continue
-            m = re.search(r'\.([bhsd])\}?\[(\d+)\]', chunk)
+            m = re.search(r'\.([bhsd])\}?\[(0x[0-9a-fA-F]+|\d+)\]', chunk)
             if m:
                 lane_of[index] = ({'b': 8, 'h': 16, 's': 32, 'd': 64}[m.group(1)],
-                                  int(m.group(2)))
+                                  int(m.group(2), 0))
             index += 1
         return lane_of
 
@@ -1075,6 +1284,39 @@ class Lifter:
             return 'vecq_reduce(%s, %s, NULL, 0, %d, %d, %s);' % (
                 d, src(1), lane_es, count, self.Q_REDUCE[m])
 
+        if m in ('movi', 'mvni'):
+            val = ins.imm or 0
+            if ins.shift:
+                if ins.shift_type == 'msl':
+                    val = ((val << ins.shift) | ((1 << ins.shift) - 1))
+                else:
+                    val = (val << ins.shift)
+            mask = (1 << es) - 1
+            if m == 'mvni':
+                val = (~val) & mask
+            else:
+                val = val & mask
+            return 'vecq_dup_gp(%s, 0x%xULL, %d, %d);' % (d, val, es, count)
+
+        if m == 'ins':
+            dst_es, dst_lane = lane_of.get(0, (es, ins.fp_lane or 0))
+            if gp:
+                return 'vecq_ins_lane(%s, (uint64_t)%s, %d, %d);' % (
+                    d, self.reg(gp[0][1], ins.width), dst_es, dst_lane)
+            if len(vec) >= 2:
+                src_es, src_lane = lane_of.get(1, (dst_es, 0))
+                return 'vecq_ins_lane(%s, vecq_get_lane(%s, %d, %d), %d, %d);' % (
+                    d, self.vq(vec[1][2]), src_es, src_lane, dst_es, dst_lane)
+            return None
+
+        if m == 'tbl':
+            nbytes = count if es == 8 else (es * count // 8)
+            if len(vec) == 3:
+                return 'vecq_tbl1(%s, %s, %s, %d);' % (d, src(1), src(2), nbytes)
+            if len(vec) == 4:
+                return 'vecq_tbl2(%s, %s, %s, %s, %d);' % (d, src(1), src(2), src(3), nbytes)
+            return None
+
         if m == 'dup':
             if gp:
                 return 'vecq_dup_gp(%s, (uint64_t)%s, %d, %d);' % (
@@ -1182,9 +1424,32 @@ class Lifter:
         # the memory operand tells the base register and the offset
         mop = mem[0][1]
         base = self.reg(self._base_of(mop))
-        addr = '%s + %d' % (base, mop.mem.disp) if mop.mem.disp else base
+        raw_addr = '%s + %d' % (base, mop.mem.disp) if mop.mem.disp else base
+        addr = 'guest_ptr(%s)' % raw_addr
+
+        # post-index writeback: "[x8], #16" or "[x8], x9"
+        post_wb = None
+        wb_m = re.search(r'\],\s*(#-?(?:0x[0-9a-fA-F]+|\d+)|x(\d+))\s*$', ins.text)
+        if wb_m:
+            tok = wb_m.group(1)
+            if tok.startswith('#'):
+                delta = int(tok[1:], 0)
+                if delta:
+                    post_wb = '%s = (uint64_t)(%s + (uint64_t)%d);' % (base, base, delta)
+            else:
+                ridx = int(wb_m.group(2))
+                post_wb = '%s = (uint64_t)(%s + c->x[%d]);' % (base, base, ridx)
+
         if ins.mnemonic == 'ld1r':
-            return 'c->v[%d] = vec_dup_gp2(0, *(const uint32_t *)(%s));' % (vec[0][2], addr)
+            es = ins.fp_es or 32
+            count = ins.fp_count or (16 // (es // 8))
+            utype = {8: 'uint8_t', 16: 'uint16_t', 32: 'uint32_t', 64: 'uint64_t'}.get(es, 'uint32_t')
+            r = vec[0][2]
+            lines = ['vecq_dup_gp(&c->v[%d], &c->vh[%d], *(const %s *)(%s), %d, %d);' % (
+                r, r, utype, addr, es, count)]
+            if post_wb:
+                lines.append(post_wb)
+            return '\n'.join(lines)
 
         es = ins.fp_es or 8
         esz = es // 8
@@ -1193,17 +1458,22 @@ class Lifter:
         lines = []
 
         if re.search(r'\.[bhsd]\}?\[', ins.text):
-            # one lane of one register
+            # one lane of one or more registers
             lane = ins.fp_lane or 0
-            r = vec[0][2]
             t = {1: 'uint8_t', 2: 'uint16_t', 4: 'uint32_t', 8: 'uint64_t'}[esz]
-            if store:
-                lines.append('*(%s *)(%s) = (%s)vecq_get_lane(&c->v[%d], &c->vh[%d], %d, %d);'
-                             % (t, addr, t, r, r, es, lane))
-            else:
-                lines.append('vecq_ins_lane(&c->v[%d], &c->vh[%d], '
-                             '(uint64_t)*(const %s *)(%s), %d, %d);'
-                             % (r, r, t, addr, es, lane))
+            for r_i, o in enumerate(vec):
+                r = o[2]
+                off = r_i * esz
+                ea = '(%s + %d)' % (addr, off) if off else addr
+                if store:
+                    lines.append('*(%s *)%s = (%s)vecq_get_lane(&c->v[%d], &c->vh[%d], %d, %d);'
+                                 % (t, ea, t, r, r, es, lane))
+                else:
+                    lines.append('vecq_ins_lane(&c->v[%d], &c->vh[%d], '
+                                 '(uint64_t)*(const %s *)%s, %d, %d);'
+                                 % (r, r, t, ea, es, lane))
+            if post_wb:
+                lines.append(post_wb)
             return '\n'.join(lines)
 
         n = len(vec)
@@ -1223,6 +1493,8 @@ class Lifter:
                                      % (r, addr, i * step + 8))
                     else:
                         lines.append('c->vh[%d] = 0;' % r)
+            if post_wb:
+                lines.append(post_wb)
             return '\n'.join(lines)
 
         # the interleaved groups: the lane i of register r sits at place i * n + r
@@ -1241,6 +1513,8 @@ class Lifter:
         if not store and count * esz < 16:
             for o in vec:
                 lines.append('c->vh[%d] = 0;' % o[2])
+        if post_wb:
+            lines.append(post_wb)
         return '\n'.join(lines)
 
     def lift_shift(self, ins, fn):
@@ -1249,16 +1523,21 @@ class Lifter:
         if rd is None:
             return None
         op = C_SHIFT[ins.mnemonic]
+        mask = ins.width - 1
         if ins.rm is not None:
-            amount = self.reg(ins.rm, ins.width)
+            amount = '(%s & %d)' % (self.reg(ins.rm, ins.width), mask)
         else:
-            amount = '%d' % (ins.imm or 0)
+            amount = '%d' % ((ins.imm or 0) & mask)
+        rn = self.reg(ins.rn, ins.width)
         if ins.mnemonic == 'ror':
             # C has no rotate operator, so the runtime does it
-            value = 'rotate_%s(%s, %s)' % ('64' if ins.width == 64 else '32',
-                                           self.reg(ins.rn, ins.width), amount)
+            value = 'rotate_%s(%s, %s)' % ('64' if ins.width == 64 else '32', rn, amount)
+        elif ins.mnemonic == 'asr':
+            st = 'int64_t' if ins.width == 64 else 'int32_t'
+            value = '((%s)%s >> %s)' % (st, rn, amount)
         else:
-            value = '(%s %s %s)' % (self.reg(ins.rn, ins.width), op, amount)
+            t = self.type_for(ins.width)
+            value = '((%s)%s %s %s)' % (t, rn, op, amount)
         return '%s = (%s)%s;' % (rd, self.type_for(ins.width), value)
 
     def lift_mul(self, ins, fn):
@@ -1274,14 +1553,24 @@ class Lifter:
                                               self.reg(ins.rm, ins.width))
         elif ins.mnemonic in ('madd', 'msub'):
             sign = '+' if ins.mnemonic == 'madd' else '-'
-            value = '(%s %s %s * %s)' % (self.reg(ins.rn, ins.width), sign,
-                                        self.reg(ins.rm, ins.width),
-                                        self.reg(ins.extra, ins.width) if ins.extra else '0')
+            acc = self.reg(ins.extra, ins.width) if ins.extra is not None else '0'
+            value = '(%s %s (%s * %s))' % (acc, sign,
+                                           self.reg(ins.rn, ins.width),
+                                           self.reg(ins.rm, ins.width))
         elif ins.mnemonic in ('sdiv', 'udiv'):
             signed = ins.mnemonic == 'sdiv'
-            a = ('(int64_t)%s' if signed else '%s') % self.reg(ins.rn, ins.width)
-            b = ('(int64_t)%s' if signed else '%s') % self.reg(ins.rm, ins.width)
-            value = '(%s / %s)' % (a, b)
+            if signed:
+                dt = 'int64_t' if ins.width == 64 else 'int32_t'
+                mn = 'INT64_MIN' if ins.width == 64 else 'INT32_MIN'
+                a = '(%s)%s' % (dt, self.reg(ins.rn, ins.width))
+                b = '(%s)%s' % (dt, self.reg(ins.rm, ins.width))
+                value = '((%s) == 0 ? 0 : ((%s) == %s && (%s) == -1 ? %s : ((%s) / (%s))))' % (
+                    b, a, mn, b, mn, a, b)
+            else:
+                dt = self.type_for(ins.width)
+                a = '(%s)%s' % (dt, self.reg(ins.rn, ins.width))
+                b = '(%s)%s' % (dt, self.reg(ins.rm, ins.width))
+                value = '((%s) == 0 ? 0 : ((%s) / (%s)))' % (b, a, b)
         elif ins.mnemonic == 'mneg':
             a = self.reg(ins.rn, ins.width)
             b = self.reg(ins.rm, ins.width)
@@ -1312,15 +1601,19 @@ class Lifter:
     def lift_bic(self, ins, fn):
         """The bits that are clear: the result is the source with some bits removed."""
         rd = self.store(ins.rd, ins.width)
-        if rd is None:
-            return None
+        t = self.type_for(ins.width)
         if ins.rm is not None:
-            rhs = self.reg(ins.rm, ins.width)
+            rhs = self._shift_ext_expr(self.reg(ins.rm, ins.width), ins)
         else:
             rhs = self.imm(ins.imm)
-        shift = ins.shift or 0
-        value = '(%s & ~(%s << %d))' % (self.reg(ins.rn, ins.width), rhs, shift)
-        return '%s = (%s)%s;' % (rd, self.type_for(ins.width), value)
+        value = '(%s & ~(%s))' % (self.reg(ins.rn, ins.width), rhs)
+        lines = []
+        if ins.mnemonic == 'bics':
+            width = '64' if ins.width == 64 else '32'
+            lines.append('c->nzcv = flags_test_%s((%s)%s);' % (width, t, value))
+        if rd is not None:
+            lines.append('%s = (%s)%s;' % (rd, t, value))
+        return '\n'.join(lines) or None
 
     def lift_vector_bits(self, ins, fn):
         """The bitwise forms that work on whole vector registers."""
@@ -1346,17 +1639,36 @@ class Lifter:
         src = self.reg(ins.rn, ins.width)
         t = self.type_for(ins.width)
         if ins.mnemonic == 'clz':
-            value = '(%s ? __builtin_clzll(%s) : %d)' % (src, src, ins.width)
+            if ins.width == 32:
+                value = '((uint32_t)%s ? __builtin_clz((uint32_t)%s) : 32)' % (src, src)
+            else:
+                value = '(%s ? __builtin_clzll(%s) : 64)' % (src, src)
         elif ins.mnemonic == 'cls':
-            value = '(%s ? __builtin_clzll((%s) << 1) : %d)' % (src, src, ins.width)
+            if ins.width == 32:
+                value = ('(((uint32_t)%s ^ (uint32_t)((int32_t)%s >> 31)) ? '
+                         '(__builtin_clz((uint32_t)%s ^ (uint32_t)((int32_t)%s >> 31)) - 1) : 31)'
+                         % (src, src, src, src))
+            else:
+                value = ('((%s ^ (uint64_t)((int64_t)%s >> 63)) ? '
+                         '(__builtin_clzll(%s ^ (uint64_t)((int64_t)%s >> 63)) - 1) : 63)'
+                         % (src, src, src, src))
         elif ins.mnemonic == 'rbit':
-            value = '__builtin_bitreverse64(%s)' % src
+            if ins.width == 32:
+                value = '__builtin_bitreverse32((uint32_t)%s)' % src
+            else:
+                value = '__builtin_bitreverse64(%s)' % src
         elif ins.mnemonic == 'rev':
-            value = '__builtin_bswap64(%s)' % src
+            if ins.width == 32:
+                value = '__builtin_bswap32((uint32_t)%s)' % src
+            else:
+                value = '__builtin_bswap64(%s)' % src
         elif ins.mnemonic == 'rev32':
             value = '(__builtin_bswap32((uint32_t)%s) | ((uint64_t)__builtin_bswap32((uint32_t)(%s >> 32)) << 32))' % (src, src)
-        else:
-            value = '((%s >> 8) | (%s << 8))' % (src, src)
+        else:  # rev16
+            if ins.width == 32:
+                value = '((((uint32_t)%s & 0x00ff00ffU) << 8) | (((uint32_t)%s >> 8) & 0x00ff00ffU))' % (src, src)
+            else:
+                value = '(((%s & 0x00ff00ff00ff00ffULL) << 8) | ((%s >> 8) & 0x00ff00ff00ff00ffULL))' % (src, src)
         return '%s = (%s)%s;' % (rd, t, value)
 
     def lift_logic(self, ins, fn):
@@ -1366,7 +1678,7 @@ class Lifter:
         if op is None:
             raise Unsupported('no C operator for %r' % ins.mnemonic)
         if ins.rm is not None:
-            rhs = self.reg(ins.rm, ins.width)
+            rhs = self._shift_ext_expr(self.reg(ins.rm, ins.width), ins)
         else:
             rhs = self.imm(ins.imm)
         if rd is None:
@@ -1384,11 +1696,15 @@ class Lifter:
     def lift_move_wide(self, ins, fn):
         t = self.type_for(ins.width)
         rd = self.reg(ins.rd, ins.width)
+        shifted = (ins.imm or 0) << (ins.shift or 0)
         if ins.mnemonic == 'movn':
-            # movn inverts the bits of the immediate
-            value = '(~%s)' % self.imm(ins.imm)
+            # movn inverts the bits of the shifted immediate
+            if ins.shift:
+                value = '(~(%s)%s)' % (t, self.imm(shifted))
+            else:
+                value = '(~%s)' % self.imm(shifted)
         elif ins.mnemonic == 'movz':
-            value = self.imm(ins.imm)
+            value = self.imm(shifted)
         else:                       # movk keeps the other bits and replaces one half
             value = '((%s & ~((%s)0x%x << %d)) | ((%s)0x%x << %d))' % (
                 rd, t, 0xffff, ins.shift, t, ins.imm, ins.shift)
@@ -1432,42 +1748,60 @@ class Lifter:
     def lift_vec_pair(self, ins):
         """A pair load or store of two vector registers."""
         addr = self.address_expr(ins)
-        step = 8 if ins.mem_width == 64 else 16
+        step = 4 if ins.fp_kind == 's' else (8 if ins.mem_width == 64 else 16)
         if ins.fp_rm is None:
             raise Unsupported('a pair without a second register')
         lines = []
         for n, reg in ((0, ins.fp_rd), (step, ins.fp_rm)):
             if ins.mnemonic.startswith('st'):
-                lines.append('*(uint64_t *)(%s + %d) = c->v[%d];' % (addr, n, reg))
-                if step == 16:
-                    lines.append('*(uint64_t *)(%s + %d) = c->vh[%d];'
-                                 % (addr, n + 8, reg))
+                if step == 4:
+                    lines.append('*(uint32_t *)(%s + %d) = (uint32_t)c->v[%d];' % (addr, n, reg))
+                else:
+                    lines.append('*(uint64_t *)(%s + %d) = c->v[%d];' % (addr, n, reg))
+                    if step == 16:
+                        lines.append('*(uint64_t *)(%s + %d) = c->vh[%d];'
+                                     % (addr, n + 8, reg))
             else:
-                lines.append('c->v[%d] = *(const uint64_t *)(%s + %d);' % (reg, addr, n))
-                if step == 16:
-                    lines.append('c->vh[%d] = *(const uint64_t *)(%s + %d);'
-                                 % (reg, addr, n + 8))
+                if step == 4:
+                    lines.append('c->v[%d] = *(const uint32_t *)(%s + %d);' % (reg, addr, n))
+                    lines.append('c->vh[%d] = 0;' % reg)
+                else:
+                    lines.append('c->v[%d] = *(const uint64_t *)(%s + %d);' % (reg, addr, n))
+                    if step == 16:
+                        lines.append('c->vh[%d] = *(const uint64_t *)(%s + %d);'
+                                     % (reg, addr, n + 8))
+                    else:
+                        lines.append('c->vh[%d] = 0;' % reg)
+        if ins.writeback:
+            lines.append('%s = (uint64_t)(%s);'
+                         % (self.reg(ins.rn), self.writeback_expr(ins)))
         return '\n'.join(lines)
 
     def lift_vec_mem(self, ins, addr):
         """A load or store of a vector register."""
         width = ins.mem_width
+        out = []
+        is_store = ins.mnemonic.startswith(('str', 'stur'))
         if width == 128:
             # a 128-bit register is two halves, and both of them are moved
-            if ins.mnemonic.startswith('str'):
-                return ('*(uint64_t *)(%s) = c->v[%d];\n'
-                        '*(uint64_t *)(%s + 8) = c->vh[%d];'
-                        % (addr, ins.fp_rd, addr, ins.fp_rd))
-            return ('c->v[%d] = *(const uint64_t *)(%s);\n'
-                    'c->vh[%d] = *(const uint64_t *)(%s + 8);'
-                    % (ins.fp_rd, addr, ins.fp_rd, addr))
-        t = {8: 'uint8_t', 16: 'uint16_t', 32: 'uint32_t', 64: 'uint64_t'}[width]
-        if ins.mnemonic.startswith('str'):
-            return '*(%s *)(%s) = (%s)c->v[%d];' % (t, addr, t, ins.fp_rd)
-        # a load of the D/S/H/B view clears the rest of the register, as the hardware
-        # does when it writes less than the whole V one
-        return 'c->v[%d] = (%s)*(const %s *)(%s);\nc->vh[%d] = 0;' % (
-            ins.fp_rd, t, t, addr, ins.fp_rd)
+            if is_store:
+                out.append('*(uint64_t *)(%s) = c->v[%d];' % (addr, ins.fp_rd))
+                out.append('*(uint64_t *)(%s + 8) = c->vh[%d];' % (addr, ins.fp_rd))
+            else:
+                out.append('c->v[%d] = *(const uint64_t *)(%s);' % (ins.fp_rd, addr))
+                out.append('c->vh[%d] = *(const uint64_t *)(%s + 8);' % (ins.fp_rd, addr))
+        else:
+            t = {8: 'uint8_t', 16: 'uint16_t', 32: 'uint32_t', 64: 'uint64_t'}[width]
+            if is_store:
+                out.append('*(%s *)(%s) = (%s)c->v[%d];' % (t, addr, t, ins.fp_rd))
+            else:
+                # a load of the D/S/H/B view clears the rest of the register
+                out.append('c->v[%d] = (%s)*(const %s *)(%s);' % (ins.fp_rd, t, t, addr))
+                out.append('c->vh[%d] = 0;' % ins.fp_rd)
+        if ins.writeback:
+            out.append('%s = (uint64_t)(%s);'
+                       % (self.reg(ins.rn), self.writeback_expr(ins)))
+        return '\n'.join(out)
 
     def lift_pair(self, ins, fn):
         if ins.fp_rd is not None:
@@ -1477,12 +1811,10 @@ class Lifter:
         t = self.type_for(ins.width)
         if ins.mnemonic == 'stp':
             out = []
-            if ins.rd is not None and ins.rd >= 0:
-                out.append('*(%s *)(%s) = (%s)%s;'
-                           % (t, addr, t, self.reg(ins.rd, ins.width)))
-            if ins.rm is not None and ins.rm >= 0:
-                out.append('*(%s *)(%s + %d) = (%s)%s;'
-                           % (t, addr, ins.width // 8, t, self.reg(ins.rm, ins.width)))
+            v1 = '0' if ins.rd is None else self.reg(ins.rd, ins.width)
+            v2 = '0' if ins.rm is None else self.reg(ins.rm, ins.width)
+            out.append('*(%s *)(%s) = (%s)%s;' % (t, addr, t, v1))
+            out.append('*(%s *)(%s + %d) = (%s)%s;' % (t, addr, ins.width // 8, t, v2))
             if ins.writeback:
                 # the writeback puts a guest address in the base register
                 out.append('%s = (uint64_t)(%s);'
@@ -1497,9 +1829,21 @@ class Lifter:
             st = t
         out = []
         rd = self.store(ins.rd, ins.width)
+        rm = self.store(ins.rm, ins.width)
+        if ins.rd == ins.rn and ins.rm is not None:
+            # avoid clobbering the base register before reading the second slot
+            out.append('{ uint8_t *_p = %s;' % addr)
+            if rd is not None:
+                out.append('%s = (%s)*(const %s *)(_p);' % (rd, t, st))
+            if rm is not None:
+                out.append('%s = (%s)*(const %s *)(_p + %d);' % (rm, t, st, step))
+            if ins.writeback:
+                out.append('%s = (uint64_t)(%s);'
+                           % (self.reg(ins.rn), self.writeback_expr(ins)))
+            out.append('}')
+            return '\n'.join(out)
         if rd is not None:
             out.append('%s = (%s)*(const %s *)(%s);' % (rd, t, st, addr))
-        rm = self.store(ins.rm, ins.width)
         if rm is not None:
             out.append('%s = (%s)*(const %s *)(%s + %d);'
                        % (rm, t, st, addr, step))
@@ -1519,11 +1863,22 @@ class Lifter:
             return '%s + %s' % (self.guest_address(ins), self.imm(ins.extra))
         return self.guest_address(ins)
 
+    def index_expr(self, ins):
+        """The C expression for a memory index register, with its extend and shift."""
+        idx = self.reg(ins.index)
+        if ins.ext == 3:        # ARM64_EXT_UXTW
+            idx = '(uint64_t)(uint32_t)%s' % idx
+        elif ins.ext == 7:      # ARM64_EXT_SXTW
+            idx = '(uint64_t)(int64_t)(int32_t)%s' % idx
+        if ins.shift:
+            idx = '(%s << %d)' % (idx, ins.shift)
+        return idx
+
     def guest_address(self, ins):
         """The C expression for the guest's own address of a load or a store."""
         base = self.reg(ins.rn)
         if ins.index is not None:
-            return '%s + %s' % (base, self.reg(ins.index))
+            return '%s + %s' % (base, self.index_expr(ins))
         if ins.imm:
             return '%s + %s' % (base, self.imm(ins.imm))
         return base
@@ -1536,7 +1891,7 @@ class Lifter:
         """
         base = self.reg(ins.rn)
         if ins.index is not None:
-            offset = '%s + %s' % (base, self.reg(ins.index))
+            offset = '%s + %s' % (base, self.index_expr(ins))
         elif ins.imm:
             offset = '%s + %s' % (base, self.imm(ins.imm))
         else:
@@ -1549,15 +1904,11 @@ class Lifter:
     def lift_jump_table(self, ins, fn, table):
         """A jump table: a switch with one case per entry of the table.
 
-        The index is the register the table was read with, and each case goes to the
-        address the entry points at. The default case is the branch the bounds check
-        sends the index to.
-
-        The entries were read when the table was found, so the switch does not read
-        the table again: the guest's memory is not mapped while the code is lifted.
-        The instructions that read the table are left out for the same reason.
+        The index is captured at table.reads[-1] (the exact table-read instruction,
+        before any later instructions scheduled before the branch can overwrite
+        the index register), and each case goes to the address the entry points at.
         """
-        index = self.reg(table.index, 32)
+        index = ('_jt_%x' % ins.address) if table.reads else ('(uint32_t)%s' % self.reg(table.index, 32))
         lines = ['switch (%s) {' % index]
         for n, target in enumerate(table.entries):
             if target is None:
@@ -1586,7 +1937,7 @@ class Lifter:
         """A conditional branch to an address: a goto inside, a call outside."""
         if not (fn.address <= target < fn.end):
             fn.calls.append(target)
-            return 'if (%s) call_at(c, 0x%x);' % (test, target)
+            return 'if (%s) { call_at(c, 0x%x); return; }' % (test, target)
         if target not in fn.labels:
             fn.labels.append(target)
         return 'if (%s) goto L_%x;' % (test, target)
@@ -1616,19 +1967,28 @@ class Lifter:
         fn = Function(address=address, name='f_%x' % address)
         fn.size = len(words) * 4
         fn.end = address + fn.size
-        fn.tables = tables or {}
+        fn.tables = {a: t for a, t in (tables or {}).items() if address <= a < fn.end}
         # an address the program names as code gets a label, so the switch that enters
         # the body can start there
         for at in entries:
             if address < at < fn.end and at not in fn.labels:
                 fn.labels.append(at)
         # the instructions that read a jump table are left out: the switch replaces
-        # them, and the guest's memory is not mapped while the code is lifted
-        for table in fn.tables.values():
+        # them, and the guest's memory is not mapped while the code is lifted.
+        # Capture the index register at table.reads[-1] (the exact load for this table),
+        # before later instructions scheduled prior to the branch can overwrite it.
+        jt_capture = {}
+        for br_at, table in fn.tables.items():
             fn.skip.update(table.reads)
+            if table.reads:
+                jt_capture.setdefault(table.reads[-1], []).append((br_at, table))
         for i, word in enumerate(words):
             at = address + i * 4
             if at in fn.skip:
+                if at in jt_capture:
+                    stmts = ['_jt_%x = (uint32_t)%s;' % (br_at, self.reg(tbl.index, 32))
+                             for br_at, tbl in jt_capture[at]]
+                    fn.body.append((at, ' '.join(stmts)))
                 continue
             try:
                 ins = decode(word, at)
@@ -1668,6 +2028,9 @@ class Lifter:
         # The body lives in one function that takes the address to enter at, and the
         # name the rest of the module calls starts at the top.
         out.append('void %s_at(Ctx *c, uint64_t at) {' % fn.name)
+        for br_at, tbl in sorted(fn.tables.items()):
+            if tbl.reads:
+                out.append('    uint32_t _jt_%x = 0;' % br_at)
         labels = set(fn.labels)
         out.append('    switch (at) {')
         for at in sorted(labels):

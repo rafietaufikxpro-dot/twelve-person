@@ -47,6 +47,13 @@ int  nvn_vk_create_shader_module(const uint32_t *words, size_t word_count,
 
 /* Program object tracking */
 #define NVN_VK_PIPE_MAX_TOPOLOGIES 8
+#define NVN_VK_PIPE_CACHE_MAX      16
+
+typedef struct NvnVkPipeEntry {
+    uint32_t   topo;
+    uint32_t   blend_key;
+    VkPipeline pipe;
+} NvnVkPipeEntry;
 
 typedef struct NvnVkProgram {
     void            *guest_prog;
@@ -56,6 +63,13 @@ typedef struct NvnVkProgram {
     VkDescriptorSetLayout desc_layout;
     VkPipelineLayout pipe_layout;
     VkPipeline       pipelines[NVN_VK_PIPE_MAX_TOPOLOGIES];
+    NvnVkPipeEntry   pipe_cache[NVN_VK_PIPE_CACHE_MAX];
+    int              pipe_cache_cnt;
+    uint64_t         maxwell_vs_data;
+    uint64_t         maxwell_fs_data;
+    uint64_t         maxwell_vs_ctrl;
+    uint64_t         maxwell_fs_ctrl;
+    int              maxwell_compiled;
     struct NvnVkProgram *next;
 } NvnVkProgram;
 
@@ -71,6 +85,10 @@ VkRenderPass  nvn_vk_get_default_render_pass(void);
 VkFramebuffer nvn_vk_get_swapchain_framebuffer(uint32_t image_idx);
 
 /* Pipeline retrieval / caching */
+void          nvn_vk_set_active_vertex_layout(int32_t na, const uint32_t *attribs,
+                                              int32_t ns, const uint64_t *streams);
+void          nvn_vk_set_active_blend(int enable, uint8_t src_c, uint8_t dst_c,
+                                      uint8_t src_a, uint8_t dst_a, uint8_t eq_c, uint8_t eq_a);
 VkPipeline    nvn_vk_program_get_pipeline(NvnVkProgram *prog, VkRenderPass pass, uint32_t topology);
 
 #ifdef __cplusplus

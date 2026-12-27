@@ -238,6 +238,11 @@ void nvn_texture_builder_get_packaged_texture_layout(void *builder, uint8_t *out
     memcpy(out, (char *)builder + TB_LAYOUT, 8);
 }
 
+int32_t nvn_texture_builder_has_packaged_layout(void *builder)
+{
+    return (int32_t)tb_get(builder, TB_HAS_LAYOUT);
+}
+
 /* The size the texture takes in the pool: the width, the height and the depth,
    times the size of a texel, times the number of the levels. */
 int64_t nvn_texture_builder_get_storage_size(void *builder)
@@ -347,11 +352,16 @@ void nvn_sampler_builder_defaults(void *builder)
 
 void nvn_sampler_builder_set_min_mag_filter(void *builder, int64_t value)
 { sp_set(builder, SP_MIN, (uint8_t)value); }
+void nvn_sampler_builder_set_wrap_mode3(void *builder, int64_t s, int64_t t, int64_t r)
+{
+    sp_set(builder, SP_WRAP_S, (uint8_t)s);
+    sp_set(builder, SP_WRAP_T, (uint8_t)t);
+    sp_set(builder, SP_WRAP_R, (uint8_t)r);
+}
+
 void nvn_sampler_builder_set_wrap_mode(void *builder, int64_t value)
 {
-    sp_set(builder, SP_WRAP_S, (uint8_t)value);
-    sp_set(builder, SP_WRAP_T, (uint8_t)value);
-    sp_set(builder, SP_WRAP_R, (uint8_t)value);
+    nvn_sampler_builder_set_wrap_mode3(builder, value, value, value);
 }
 void nvn_sampler_builder_set_lod_clamp(void *builder, float min, float max)
 {
@@ -386,6 +396,7 @@ void nvn_sampler_builder_set_border_color(void *builder, float r, float g,
 
 int64_t nvn_sampler_builder_get_min_mag_filter(void *builder) { return sp_get(builder, SP_MIN); }
 int64_t nvn_sampler_builder_get_wrap_mode(void *builder) { return sp_get(builder, SP_WRAP_S); }
+int64_t nvn_sampler_builder_get_wrap_mode_t(void *builder) { return sp_get(builder, SP_WRAP_T); }
 int64_t nvn_sampler_builder_get_compare(void *builder) { return sp_get(builder, SP_CMPMODE); }
 int64_t nvn_sampler_builder_get_reduction_filter(void *builder) { return sp_get(builder, SP_REDUCTION); }
 int64_t nvn_sampler_builder_get_max_anisotropy(void *builder) { return (int64_t)sp_get_float(builder, SP_ANISO); }

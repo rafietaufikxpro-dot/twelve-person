@@ -235,7 +235,11 @@ static GuestFile *file_get(int64_t handle)
 int nnfs_open_file(const char *guest_path, int write, int64_t *out_handle)
 {
     char path[NNFS_PATH_MAX];
-    if (!nnfs_resolve(guest_path, path, sizeof path))
+    int resolved = nnfs_resolve(guest_path, path, sizeof path);
+    printf("  [nnfs] OpenFile guest=\"%s\" resolved=%d host=\"%s\" write=%d\n",
+           guest_path ? guest_path : "(null)", resolved, resolved ? path : "", write);
+    fflush(stdout);
+    if (!resolved)
         return 0;
 
     GuestFile *f = file_slot();
@@ -256,6 +260,9 @@ int nnfs_open_file(const char *guest_path, int write, int64_t *out_handle)
     f->handle = fp;
 
     *out_handle = (int64_t)(f - g_files) + 1;
+    printf("  [nnfs] OpenFile \"%s\" -> handle=%lld size=%lld\n",
+           guest_path ? guest_path : "", (long long)*out_handle, (long long)f->size);
+    fflush(stdout);
     return 1;
 }
 
@@ -586,7 +593,12 @@ int nnfs_write_file_out(int64_t handle, int64_t offset, const void *buffer,
 
 int nnfs_get_entry_type(int64_t *out_type, const char *path)
 {
-    return nnfs_entry_type(path, out_type);
+    int64_t t = 0;
+    if (!nnfs_entry_type(path, &t))
+        return 0;
+    if (out_type)
+        *(uint32_t *)out_type = (uint32_t)t;
+    return 1;
 }
 
 int nnfs_get_directory_count(int64_t *out_count, int64_t handle)
@@ -633,16 +645,29 @@ int nnfs_mount_save_data(const char *name)
     if (!name || !*name)
         name = "save";
     char root[NNFS_PATH_MAX];
-    snprintf(root, sizeof root, "%s/saves/%s", g_romfs_root, name);
-    /* the directory is made, so the game can write into it */
+    const char *saves_dir = "d:/Games/onetwoswitch-recomp/save_data";
+    snprintf(root, sizeof root, "%s/%s", saves_dir, name);
+    /* Create persistent save directory outside game_data/romfs */
 #ifdef _WIN32
-    _mkdir(g_romfs_root);
+    _mkdir(saves_dir);
     _mkdir(root);
 #else
-    mkdir(g_romfs_root, 0777);
+    mkdir(saves_dir, 0777);
     mkdir(root, 0777);
 #endif
+    fprintf(stderr, "  [nnfs] MountSaveData \"%s\" -> \"%s\"\n", name, root);
     return mount_add(name, root) != NULL;
+}
+
+int nnfs_commit_save_data(const char *name)
+{
+    for (int i = 0; i < MAX_FILES; i++) {
+        if (g_files[i].used && g_files[i].handle) {
+            fflush((FILE *)g_files[i].handle);
+        }
+    }
+    fprintf(stderr, "  [nnfs] CommitSaveData \"%s\" flushed to disk\n", (name && *name) ? name : "save");
+    return 1;
 }
 
 int nnfs_unmount(const char *name)

@@ -41,6 +41,8 @@ __attribute__((weak)) uint64_t g_guest_base = 0;
 #define GUEST_PTR_DEFINED
 static inline void *guest_ptr(uint64_t address)
 {
+    if (!address)
+        return NULL;
     return (void *)(uintptr_t)(address + g_guest_base);
 }
 #endif

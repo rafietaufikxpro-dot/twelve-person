@@ -68,6 +68,8 @@ int32_t nvn_obj_window_get_present_interval(const void *window);
 int32_t nvn_obj_window_get_num_textures(const void *window);
 int32_t nvn_obj_window_get_num_active_textures(const void *window);
 void nvn_obj_window_set_num_active_textures(void *window, int32_t count);
+int nvn_obj_is_window_texture(const void *tex);
+void *nvn_obj_get_texture_ptr_by_id(int32_t tex_id);
 
 /* ---- Memory Pool ---- */
 void nvn_obj_memory_pool_builder_set_defaults(void *builder);
@@ -122,6 +124,8 @@ int32_t nvn_obj_texture_pool_initialize(void *pool, void *memory_pool, size_t of
 void nvn_obj_texture_pool_finalize(void *pool);
 void nvn_obj_texture_pool_register_texture(void *pool, int32_t id, const void *texture, const void *view);
 int32_t nvn_obj_texture_pool_get_size(const void *pool);
+int nvn_obj_get_texture_meta_by_id(int32_t tex_id, uint8_t out_swizzle[4], uint8_t out_layout[8], int32_t *out_has_layout);
+int nvn_obj_texture_has_explicit_swizzle(int32_t tex_id);
 
 /* ---- Sampler ---- */
 int32_t nvn_obj_sampler_initialize(void *sampler, const void *builder);
@@ -136,7 +140,9 @@ float nvn_obj_sampler_get_lod_bias(const void *sampler);
 int32_t nvn_obj_sampler_pool_initialize(void *pool, void *memory_pool, size_t offset, int32_t count);
 void nvn_obj_sampler_pool_finalize(void *pool);
 void nvn_obj_sampler_pool_register_sampler(void *pool, int32_t id, const void *sampler);
+void nvn_obj_sampler_pool_register_sampler_builder(void *pool, int32_t id, const void *builder);
 int32_t nvn_obj_sampler_pool_get_size(const void *pool);
+int nvn_obj_get_sampler_wrap_by_id(int32_t smp_id, int32_t *out_s, int32_t *out_t);
 
 /* ---- Sync ---- */
 int32_t nvn_obj_sync_initialize(void *sync, void *device);

@@ -52,6 +52,13 @@ for _kind, _prefix in (('v', 'V'), ('d', 'D'), ('s', 'S'), ('q', 'Q'),
         if _id is not None:
             VEC_REGS[_id] = (_kind, _i)
 
+# the names of the system registers, by Capstone's id for them, so a `mrs` says which
+# register it reads instead of a number
+SYSREGS = {}
+for _name in dir(capstone.arm64):
+    if _name.startswith('ARM64_SYSREG_'):
+        SYSREGS[getattr(capstone.arm64, _name)] = _name[len('ARM64_SYSREG_'):].lower()
+
 COND_NAMES = ['eq', 'ne', 'hs', 'lo', 'mi', 'pl', 'vs', 'vc',
               'hi', 'ls', 'ge', 'lt', 'gt', 'le', 'al', 'nv']
 
@@ -70,6 +77,13 @@ def _cond_name(cc):
 # bits 30:29: 00 = MOVN, 10 = MOVZ, 11 = MOVK (checked against the assembler).
 MOVE_WIDE = {0b00: 'movn', 0b10: 'movz', 0b11: 'movk'}
 
+SHIFT_MAP = {
+    capstone.arm64.ARM64_SFT_LSL: 'lsl',
+    capstone.arm64.ARM64_SFT_LSR: 'lsr',
+    capstone.arm64.ARM64_SFT_ASR: 'asr',
+    capstone.arm64.ARM64_SFT_ROR: 'ror',
+}
+
 
 class Unsupported(Exception):
     pass
@@ -81,8 +95,8 @@ class Insn:
     __slots__ = ('word', 'address', 'mnemonic', 'op', 'rd', 'rn', 'rm', 'imm',
                  'shift', 'shift_type', 'width', 'cond', 'target', 'memory',
                  'signed', 'text', 'writeback', 'index', 'mem_width', 'extra',
-                 'fp_rd', 'fp_rn', 'fp_rm', 'fp_kind', 'fp_ops',
-                 'fp_lane', 'fp_size', 'fp_es', 'fp_count')
+                 'ext', 'fp_rd', 'fp_rn', 'fp_rm', 'fp_kind', 'fp_ops',
+                 'fp_lane', 'fp_size', 'fp_es', 'fp_count', 'sysreg')
 
     def __init__(self, **kw):
         for k in self.__slots__:
@@ -135,9 +149,14 @@ class Decoder:
             # The operands tell them apart.
             if len(ops) > 1 and ops[1].type == capstone.arm64.ARM64_OP_REG:
                 if ops[0].reg in VEC_REGS and ops[1].reg in VEC_REGS:
-                    # a move of a whole vector register
-                    mnemonic = 'movvec'
-                    ins.mnemonic = ins.op = 'movvec'
+                    if '[' in ci.op_str:
+                        # a move of one vector lane into another vector lane (INS element)
+                        mnemonic = 'insvec'
+                        ins.mnemonic = ins.op = 'insvec'
+                    else:
+                        # a move of a whole vector register
+                        mnemonic = 'movvec'
+                        ins.mnemonic = ins.op = 'movvec'
                 elif ops[0].reg in VEC_REGS:
                     # a move into one lane of a vector register
                     mnemonic = 'inslane'
@@ -151,9 +170,9 @@ class Decoder:
                     # The lane and the size of it are in the text Capstone wrote:
                     # "w1, v0.s[0]" says a single-precision lane 0.
                     import re as _re
-                    m = _re.search(r'\.([bhsd])\[(\d+)\]', ci.op_str)
+                    m = _re.search(r'\.([bhsd])\[(0x[0-9a-fA-F]+|\d+)\]', ci.op_str)
                     if m:
-                        ins.fp_lane = int(m.group(2))
+                        ins.fp_lane = int(m.group(2), 0)
                         ins.fp_size = {'b': 8, 'h': 16, 's': 32, 'd': 64}[m.group(1)]
                     else:
                         ins.fp_lane = 0
@@ -171,6 +190,16 @@ class Decoder:
                     if mnemonic is None:
                         raise Unsupported('move wide form 0x%08x' % word)
                     ins.mnemonic = ins.op = mnemonic
+        elif mnemonic in ('mrs', 'msr'):
+            # one operand is the system register, the other the general purpose one;
+            # the two forms name them in opposite orders
+            for o in ops:
+                if o.type == capstone.arm64.ARM64_OP_REG:
+                    ins.rd = self._reg(o.reg)
+                elif o.type == capstone.arm64.ARM64_OP_SYS:
+                    ins.sysreg = SYSREGS.get(o.reg, '0x%x' % o.reg)
+            if ins.sysreg is None:
+                raise Unsupported('%s without a system register' % mnemonic)
         elif mnemonic.startswith('b.'):
             ins.op = 'bcond'
             cond = mnemonic[2:]
@@ -192,19 +221,25 @@ class Decoder:
             ins.rd = self._reg(ops[0].reg)
             if len(ops) > 1 and ops[1].type == capstone.arm64.ARM64_OP_REG:
                 ins.rn = self._reg(ops[1].reg)
+            elif len(ops) == 2 and ops[1].type == capstone.arm64.ARM64_OP_IMM:
+                # mov rd, #<bitmask-imm> (alias of orr rd, xzr, #imm)
+                ins.rn = -1
+                ins.imm = ops[1].imm
             if len(ops) > 2:
                 if ops[2].type == capstone.arm64.ARM64_OP_REG:
                     ins.rm = self._reg(ops[2].reg)
+                    if ops[2].ext:
+                        ins.ext = ops[2].ext
                     if ops[2].shift.type:
                         ins.shift = ops[2].shift.value
-                        ins.shift_type = {1: 'lsl', 2: 'lsr', 3: 'asr', 4: 'ror'}.get(
+                        ins.shift_type = SHIFT_MAP.get(
                             ops[2].shift.type, 'lsl')
                 elif ops[2].type == capstone.arm64.ARM64_OP_IMM:
                     # an immediate may carry a shift (add #1, lsl #12)
                     value = ops[2].imm
                     if ops[2].shift.type:
                         ins.shift = ops[2].shift.value
-                        ins.shift_type = {1: 'lsl', 2: 'lsr', 3: 'asr', 4: 'ror'}.get(
+                        ins.shift_type = SHIFT_MAP.get(
                             ops[2].shift.type, 'lsl')
                         value <<= ins.shift
                     ins.imm = value
@@ -224,23 +259,31 @@ class Decoder:
                     if ops[1].mem.index:
                         ins.index = self._reg(ops[1].mem.index)
                         ins.rm = ins.index
+                        if ops[1].shift.type:
+                            ins.shift = ops[1].shift.value
+                            ins.shift_type = 'lsl'
+                        if ops[1].ext:
+                            ins.ext = ops[1].ext
+                    if len(ops) > 2 and ops[2].type == capstone.arm64.ARM64_OP_IMM:
+                        ins.writeback = 'post'
+                        ins.extra = ops[2].imm
+                    elif '!' in ins.text:
+                        ins.writeback = True
                 ins.width = 64
                 return ins
             ins.signed = mnemonic in ('ldrsb', 'ldrsh', 'ldrsw', 'ldursw', 'ldursb', 'ldursh')
             # how many bits the memory access moves; the destination may be wider.
             # Capstone prints the byte and halfword forms under their own names, so the
             # mnemonic tells the size; a plain "ldr" moves a whole register.
-            if mnemonic in ('ldrb', 'strb', 'ldrsb', 'ldurb', 'ldxrb', 'ldursb'):
+            if mnemonic in ('ldrb', 'strb', 'ldrsb', 'ldurb', 'sturb', 'ldxrb', 'ldursb'):
                 ins.mem_width = 8
-            elif mnemonic in ('ldrh', 'strh', 'ldrsh', 'ldurh', 'ldxrh', 'ldursh'):
+            elif mnemonic in ('ldrh', 'strh', 'ldrsh', 'ldurh', 'sturh', 'ldxrh', 'ldursh'):
                 ins.mem_width = 16
             elif mnemonic in ('ldrsw', 'ldursw'):
                 ins.mem_width = 32
+                ins.width = 64
             else:
                 ins.mem_width = 64 if ins.width == 64 else 32
-            if ins.signed:
-                # a sign-extending load fills the whole destination register
-                ins.width = 64
             ins.rd = self._reg(ops[0].reg)
             if len(ops) > 1 and ops[1].type == capstone.arm64.ARM64_OP_MEM:
                 ins.rn = self._reg(ops[1].mem.base)
@@ -248,6 +291,11 @@ class Decoder:
                 if ops[1].mem.index:
                     ins.index = self._reg(ops[1].mem.index)
                     ins.rm = ins.index
+                    if ops[1].shift.type:
+                        ins.shift = ops[1].shift.value
+                        ins.shift_type = 'lsl'
+                    if ops[1].ext:
+                        ins.ext = ops[1].ext
                 # A load or a store can change the register the address comes from.
                 # The form after the access (ldr x0, [x1], #8) gives the step as a
                 # third operand; the form before it (ldr x0, [x1, #8]!) puts the
@@ -334,8 +382,20 @@ class Decoder:
             ins.rn = self._reg(ops[0].reg)
             if len(ops) > 1 and ops[1].type == capstone.arm64.ARM64_OP_REG:
                 ins.rm = self._reg(ops[1].reg)
+                if ops[1].ext:
+                    ins.ext = ops[1].ext
+                if ops[1].shift.type:
+                    ins.shift = ops[1].shift.value
+                    ins.shift_type = SHIFT_MAP.get(
+                        ops[1].shift.type, 'lsl')
             elif len(ops) > 1 and ops[1].type == capstone.arm64.ARM64_OP_IMM:
-                ins.imm = ops[1].imm
+                value = ops[1].imm
+                if ops[1].shift.type:
+                    ins.shift = ops[1].shift.value
+                    ins.shift_type = SHIFT_MAP.get(
+                        ops[1].shift.type, 'lsl')
+                    value <<= ins.shift
+                ins.imm = value
 
         elif mnemonic in ('ccmp', 'ccmn'):
             # the compare that only happens when the condition holds
@@ -344,6 +404,7 @@ class Decoder:
                 ins.rm = self._reg(ops[1].reg)
             elif len(ops) > 1 and ops[1].type == capstone.arm64.ARM64_OP_IMM:
                 ins.imm = ops[1].imm
+            ins.extra = ops[2].imm if len(ops) > 2 and ops[2].type == capstone.arm64.ARM64_OP_IMM else 0
             ins.cond = COND_NAMES.index(_cond_name(ci.cc)) if ci.cc in COND_MAP else 0
 
         elif mnemonic in ('tst', 'mvn', 'neg', 'negw', 'negs'):
@@ -351,7 +412,14 @@ class Decoder:
                 self._decode_float(ins, ci, ops)
             else:
                 ins.rd = self._reg(ops[0].reg)
-                ins.rn = self._reg(ops[1].reg) if len(ops) > 1 and ops[1].type == capstone.arm64.ARM64_OP_REG else None
+                if len(ops) > 1 and ops[1].type == capstone.arm64.ARM64_OP_REG:
+                    ins.rn = self._reg(ops[1].reg)
+                    if ops[1].shift.type:
+                        ins.shift = ops[1].shift.value
+                        ins.shift_type = SHIFT_MAP.get(
+                            ops[1].shift.type, 'lsl')
+                else:
+                    ins.rn = None
                 if len(ops) > 1 and ops[1].type == capstone.arm64.ARM64_OP_IMM:
                     ins.imm = ops[1].imm
 
@@ -363,16 +431,40 @@ class Decoder:
                 ins.rn = self._reg(ops[0].reg)
                 if len(ops) > 1 and ops[1].type == capstone.arm64.ARM64_OP_REG:
                     ins.rm = self._reg(ops[1].reg)
+                    if ops[1].ext:
+                        ins.ext = ops[1].ext
+                    if ops[1].shift.type:
+                        ins.shift = ops[1].shift.value
+                        ins.shift_type = SHIFT_MAP.get(
+                            ops[1].shift.type, 'lsl')
                 elif len(ops) > 1 and ops[1].type == capstone.arm64.ARM64_OP_IMM:
-                    ins.imm = ops[1].imm
+                    value = ops[1].imm
+                    if ops[1].shift.type:
+                        ins.shift = ops[1].shift.value
+                        ins.shift_type = SHIFT_MAP.get(
+                            ops[1].shift.type, 'lsl')
+                        value <<= ins.shift
+                    ins.imm = value
             else:
                 ins.rd = self._reg(ops[0].reg)
                 ins.rn = self._reg(ops[1].reg)
                 if len(ops) > 2:
                     if ops[2].type == capstone.arm64.ARM64_OP_REG:
                         ins.rm = self._reg(ops[2].reg)
+                        if ops[2].ext:
+                            ins.ext = ops[2].ext
+                        if ops[2].shift.type:
+                            ins.shift = ops[2].shift.value
+                            ins.shift_type = SHIFT_MAP.get(
+                                ops[2].shift.type, 'lsl')
                     elif ops[2].type == capstone.arm64.ARM64_OP_IMM:
-                        ins.imm = ops[2].imm
+                        value = ops[2].imm
+                        if ops[2].shift.type:
+                            ins.shift = ops[2].shift.value
+                            ins.shift_type = SHIFT_MAP.get(
+                                ops[2].shift.type, 'lsl')
+                            value <<= ins.shift
+                        ins.imm = value
 
         elif mnemonic in ('csel', 'csinc', 'csinv', 'csneg', 'csincs', 'csinvs'):
             # the conditional select, with the condition on the instruction
@@ -397,7 +489,8 @@ class Decoder:
             ins.rd = self._reg(ops[0].reg)
             ins.rn = self._reg(ops[1].reg)
 
-        elif mnemonic in ('ldar', 'ldarb', 'ldarh', 'stlr', 'strb', 'strh',
+        elif mnemonic in ('ldar', 'ldarb', 'ldarh', 'stlr', 'stlrb', 'stlrh',
+                          'strb', 'strh',
                           'ldaxr', 'ldaxrb', 'ldaxrh', 'stlxr', 'stlxrb', 'stlxrh',
                           'ldxr', 'ldxrb', 'ldxrh', 'stxr', 'stxrb', 'stxrh'):
             ins.memory = True
@@ -408,9 +501,12 @@ class Decoder:
             else:
                 ins.mem_width = 64 if ins.width == 64 else 32
             # the exclusive forms are "ldxr rd, [rn]" and "stxr rs, rt, [rn]"
-            if mnemonic.startswith('stx') and len(ops) > 2:
+            if (mnemonic.startswith('stx') or mnemonic.startswith('stlx')) and len(ops) > 2:
                 ins.rd = self._reg(ops[1].reg)       # the value to store
                 ins.rm = self._reg(ops[0].reg)       # the status register
+                ins.width = _reg_width(ops[1].reg)
+                if not (mnemonic.endswith('b') or mnemonic.endswith('h')):
+                    ins.mem_width = ins.width
             else:
                 ins.rd = self._reg(ops[0].reg)
             for o in ops:
@@ -532,15 +628,33 @@ class Decoder:
             ins.fp_rn = VEC_REGS[ops[1].reg][1]
             ins.mem_width = 128
 
+        elif mnemonic == 'insvec':
+            ins.fp_kind, ins.fp_rd = VEC_REGS[ops[0].reg]
+            ins.fp_rn = VEC_REGS[ops[1].reg][1]
+            lanes = re.findall(r'\.([bhsd])\}?\[(0x[0-9a-fA-F]+|\d+)\]', ci.op_str)
+            if ins.fp_kind in ('b', 'h', 's', 'd'):
+                # Scalar DUP <V><d>, <Vn>.<T>[<index>] (Capstone prints "mov s6, v0.s[1]")
+                ins.fp_size = {'b': 8, 'h': 16, 's': 32, 'd': 64}[lanes[0][0]] if lanes else {'b': 8, 'h': 16, 's': 32, 'd': 64}[ins.fp_kind]
+                ins.fp_lane = 0
+                ins.imm = int(lanes[0][1], 0) if lanes else 0
+            elif lanes:
+                ins.fp_size = {'b': 8, 'h': 16, 's': 32, 'd': 64}[lanes[0][0]]
+                ins.fp_lane = int(lanes[0][1], 0)
+                ins.imm = int(lanes[1][1], 0) if len(lanes) > 1 else 0
+            else:
+                ins.fp_size = 32
+                ins.fp_lane = 0
+                ins.imm = 0
+
         elif mnemonic == 'inslane':
             # a move of one lane into a vector register
             ins.fp_kind, ins.fp_rd = VEC_REGS[ops[0].reg]
             ins.rn = self._reg(ops[1].reg)
             ins.width = _reg_width(ops[1].reg)
-            lane = re.search(r'\.([bhsd])\}?\[(\d+)\]', ci.op_str)
+            lane = re.search(r'\.([bhsd])\}?\[(0x[0-9a-fA-F]+|\d+)\]', ci.op_str)
             if lane:
                 ins.fp_size = {'b': 8, 'h': 16, 's': 32, 'd': 64}[lane.group(1)]
-                ins.fp_lane = int(lane.group(2))
+                ins.fp_lane = int(lane.group(2), 0)
             else:
                 ins.fp_size = 32
                 ins.fp_lane = 0
@@ -565,8 +679,45 @@ class Decoder:
         elif mnemonic == 'clrex':
             pass
 
-        elif mnemonic == 'nop':
-            pass
+        elif mnemonic in ('ldxp', 'ldaxp', 'stxp', 'stlxp'):
+            ins.memory = True
+            if mnemonic.startswith('st'):
+                ins.extra = self._reg(ops[0].reg)    # the status register
+                ins.rd = self._reg(ops[1].reg)
+                ins.rm = self._reg(ops[2].reg)
+                ins.width = _reg_width(ops[1].reg)
+            else:
+                ins.rd = self._reg(ops[0].reg)
+                ins.rm = self._reg(ops[1].reg)
+                ins.width = _reg_width(ops[0].reg)
+            ins.mem_width = ins.width
+            for o in ops:
+                if o.type == capstone.arm64.ARM64_OP_MEM:
+                    ins.rn = self._reg(o.mem.base)
+                    ins.imm = o.mem.disp
+
+        elif mnemonic == 'extr':
+            ins.rd = self._reg(ops[0].reg)
+            ins.rn = self._reg(ops[1].reg)
+            ins.rm = self._reg(ops[2].reg)
+            ins.imm = ops[3].imm if len(ops) > 3 else 0
+
+        elif mnemonic in ('adc', 'adcs', 'sbc', 'sbcs'):
+            ins.rd = self._reg(ops[0].reg)
+            ins.rn = self._reg(ops[1].reg)
+            ins.rm = self._reg(ops[2].reg)
+
+        elif mnemonic in ('ngc', 'ngcs'):
+            ins.rd = self._reg(ops[0].reg)
+            ins.rm = self._reg(ops[1].reg)
+
+        elif mnemonic in ('nop', 'prfm', 'prfum', 'dmb', 'dsb', 'isb', 'sev', 'sevl',
+                          'wfe', 'wfi', 'yield', 'hint', 'bti', 'csdb', 'esb', 'psb',
+                          'dc', 'ic'):
+            pass                     # hints, cache maintenance and barriers: the lifter drops them
+
+        elif mnemonic in ('mrs', 'msr'):
+            pass                     # the system register was read above
 
         else:
             raise Unsupported('mnemonic %r not handled yet' % mnemonic)
@@ -585,10 +736,10 @@ class Decoder:
             ins.fp_count = int(shape.group(1))
             ins.fp_es = {'b': 8, 'h': 16, 's': 32, 'd': 64, 'q': 128}[shape.group(2)]
         # a single lane: "v0.s[2]", and in a group "{v0.s}[2]"
-        lane = re.search(r'\.([bhsd])\}?\[(\d+)\]', ci.op_str)
+        lane = re.search(r'\.([bhsd])\}?\[(0x[0-9a-fA-F]+|\d+)\]', ci.op_str)
         if lane:
             ins.fp_es = {'b': 8, 'h': 16, 's': 32, 'd': 64}[lane.group(1)]
-            ins.fp_lane = int(lane.group(2))
+            ins.fp_lane = int(lane.group(2), 0)
 
     def _freg(self, reg):
         """The vector register of a Capstone register id, as (kind, number)."""
@@ -661,10 +812,14 @@ class Decoder:
         self._parse_shape(ins, ci)
 
         # the immediate operand of the forms that take one (a shift amount, the byte
-        # of ext, the table index)
-        for o in out:
+        # of ext, the table index, or movi/mvni with lsl/msl)
+        for i, o in enumerate(out):
             if o[0] == 'imm':
                 ins.imm = o[1]
+                if ops[i].shift.type:
+                    ins.shift = ops[i].shift.value
+                    ins.shift_type = ('msl' if ops[i].shift.type == capstone.arm64.ARM64_SFT_MSL
+                                      else SHIFT_MAP.get(ops[i].shift.type, 'lsl'))
 
         # the general purpose register that takes part, if any
         for i, o in enumerate(out):

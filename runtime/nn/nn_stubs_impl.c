@@ -8,6 +8,7 @@
  * is not there, so a guest thread that waits for another one really waits.
  */
 #include "nn_stub.h"
+#include "nn_movie.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -635,4 +636,341 @@ void nn_stub_call(const char *name, void *a0, void *a1, void *a2, void *a3,
 {
     nn_stub_report(name, (uint64_t)(uintptr_t)a0);
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7;
+}
+
+uint32_t nn_load_shared_font(void *dst, uint32_t max_sz)
+{
+    if (!dst || max_sz == 0) return 0x1000u;
+    const char *paths[] = {
+        "d:/Games/onetwoswitch-recomp/deps/ARLRDBD_nx.ttf",
+        "C:/Windows/Fonts/ARLRDBD.TTF",
+        "C:/Windows/Fonts/segoeuib.ttf",
+        "C:/Windows/Fonts/arialbd.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+    };
+    for (int i = 0; i < 5; i++) {
+        FILE *f = fopen(paths[i], "rb");
+        if (!f) continue;
+        fseek(f, 0, SEEK_END);
+        long sz = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (sz > 0 && (uint32_t)sz <= max_sz) {
+            size_t n = fread(dst, 1, (size_t)sz, f);
+            fclose(f);
+            fprintf(stderr, "nn::pl: loaded shared font %s (%zu bytes)\n", paths[i], n);
+            return (uint32_t)n;
+        }
+        fclose(f);
+    }
+    return 0x1000u;
+}
+
+/* ---- nn::os::Fiber HLE via native Win32 Fibers ---- */
+
+extern uint64_t guest_call_fiber(uint64_t fn, uint64_t arg, uint64_t stack_top);
+extern void    *guest_ptr(uint64_t addr);
+
+typedef struct {
+    uint64_t guest_fiber;
+    uint64_t fn;
+    uint64_t arg;
+    uint64_t stack_top;
+    void    *win_fiber;
+    void    *catch_jb;
+    int      used;
+} GuestFiberEntry;
+
+#define MAX_GUEST_FIBERS 128
+static GuestFiberEntry g_fibers[MAX_GUEST_FIBERS];
+static _Thread_local void    *g_thread_main_fiber   = NULL;
+static _Thread_local uint64_t g_current_guest_fiber = 0;
+
+void nn_fiber_switch(uint64_t target_guest_fiber);
+
+#ifdef _WIN32
+static void WINAPI fiber_trampoline(void *param)
+{
+    GuestFiberEntry *e = (GuestFiberEntry *)param;
+    uint64_t next = guest_call_fiber(e->fn, e->arg, e->stack_top);
+    if (e->guest_fiber) {
+        *(uint8_t *)guest_ptr(e->guest_fiber + 0x20) = 4; /* FiberStatus_Completed */
+    }
+    fprintf(stderr, "nn::os::Fiber returned next=0x%llx\n", (unsigned long long)next);
+    fflush(stderr);
+    nn_fiber_switch(next);
+    for (;;) {
+        nn_fiber_switch(0);
+        Sleep(10);
+    }
+}
+#endif
+
+static GuestFiberEntry *fiber_find(uint64_t guest_fiber)
+{
+    for (int i = 0; i < MAX_GUEST_FIBERS; i++) {
+        if (g_fibers[i].used && g_fibers[i].guest_fiber == guest_fiber)
+            return &g_fibers[i];
+    }
+    return NULL;
+}
+
+int32_t nn_fiber_init(uint64_t guest_fiber, uint64_t fn, uint64_t arg,
+                      uint64_t stack, uint64_t stack_size, int32_t flag)
+{
+    (void)flag;
+    GuestFiberEntry *e = fiber_find(guest_fiber);
+    if (!e) {
+        for (int i = 0; i < MAX_GUEST_FIBERS; i++) {
+            if (!g_fibers[i].used) { e = &g_fibers[i]; break; }
+        }
+    }
+    if (!e) {
+        fprintf(stderr, "nn::os::InitializeFiber: fiber table full!\n");
+        return -1;
+    }
+#ifdef _WIN32
+    if (e->used && e->win_fiber) {
+        DeleteFiber(e->win_fiber);
+        e->win_fiber = NULL;
+    }
+    e->guest_fiber = guest_fiber;
+    e->fn          = fn;
+    e->arg         = arg;
+    e->stack_top   = (stack + stack_size) & ~15ULL;
+    e->win_fiber   = CreateFiberEx(64u << 10, 16u << 20, 0, fiber_trampoline, e);
+    e->catch_jb    = NULL;
+    e->used        = 1;
+    if (guest_fiber) {
+        *(uint8_t  *)guest_ptr(guest_fiber + 0x20) = 1; /* FiberStatus_Initialized */
+        *(uint64_t *)guest_ptr(guest_fiber + 0x28) = fn;
+        *(uint64_t *)guest_ptr(guest_fiber + 0x30) = arg;
+        *(uint64_t *)guest_ptr(guest_fiber + 0x38) = stack;
+        *(uint64_t *)guest_ptr(guest_fiber + 0x40) = stack_size;
+    }
+    fprintf(stderr, "nn::os::InitializeFiber: fiber=0x%llx fn=0x%llx arg=0x%llx stack=0x%llx+0x%llx -> %p\n",
+            (unsigned long long)guest_fiber, (unsigned long long)fn,
+            (unsigned long long)arg, (unsigned long long)stack,
+            (unsigned long long)stack_size, e->win_fiber);
+#endif
+    return 0;
+}
+
+void nn_fiber_finalize(uint64_t guest_fiber)
+{
+    GuestFiberEntry *e = fiber_find(guest_fiber);
+    if (!e) return;
+#ifdef _WIN32
+    if (e->win_fiber) {
+        if (!IsThreadAFiber() || e->win_fiber != GetCurrentFiber()) {
+            DeleteFiber(e->win_fiber);
+        }
+        e->win_fiber = NULL;
+    }
+#endif
+    e->used = 0;
+}
+
+void nn_fiber_switch(uint64_t target_guest_fiber)
+{
+#ifdef _WIN32
+    if (!g_thread_main_fiber) {
+        if (IsThreadAFiber())
+            g_thread_main_fiber = GetCurrentFiber();
+        else
+            g_thread_main_fiber = ConvertThreadToFiber(NULL);
+    }
+    void *target_win = NULL;
+    if (target_guest_fiber == 0) {
+        target_win = g_thread_main_fiber;
+    } else {
+        GuestFiberEntry *e = fiber_find(target_guest_fiber);
+        if (!e || !e->win_fiber) {
+            fprintf(stderr, "nn::os::SwitchToFiber: unknown fiber 0x%llx\n",
+                    (unsigned long long)target_guest_fiber);
+            return;
+        }
+        target_win = e->win_fiber;
+    }
+    if (g_current_guest_fiber && *(uint8_t *)guest_ptr(g_current_guest_fiber + 0x20) != 4) {
+        *(uint8_t *)guest_ptr(g_current_guest_fiber + 0x20) = 3; /* FiberStatus_Suspended */
+    }
+    if (target_guest_fiber) {
+        *(uint8_t *)guest_ptr(target_guest_fiber + 0x20) = 2; /* FiberStatus_Running */
+    }
+    g_current_guest_fiber = target_guest_fiber;
+    SwitchToFiber(target_win);
+#else
+    (void)target_guest_fiber;
+#endif
+}
+
+uint64_t nn_fiber_current(void)
+{
+    return g_current_guest_fiber;
+}
+
+void *nn_fiber_push_catch(void *jb)
+{
+    GuestFiberEntry *e = fiber_find(g_current_guest_fiber);
+    if (!e) return NULL;
+    void *prev = e->catch_jb;
+    e->catch_jb = jb;
+    return prev;
+}
+
+void nn_fiber_pop_catch(void *prev)
+{
+    GuestFiberEntry *e = fiber_find(g_current_guest_fiber);
+    if (e) e->catch_jb = prev;
+}
+
+void *nn_fiber_get_catch(void)
+{
+    GuestFiberEntry *e = fiber_find(g_current_guest_fiber);
+    return e ? e->catch_jb : NULL;
+}
+
+/* ---- nn::ro NRO dynamic module loader ---- */
+
+extern void nro_boot_load(void);
+extern void nro_sq501_load(void);
+extern void nro_sq502_load(void);
+extern void nro_gameinst_load(void);
+extern void nro_md604_load(void);
+extern void nro_md610_load(void);
+extern void nro_md612_load(void);
+extern void nro_gm107_load(void);
+extern void nro_gm102_load(void);
+extern void nro_gm111_load(void);
+extern void nro_gm113_load(void);
+extern void nro_gm136_load(void);
+extern void nro_gm105_load(void);
+extern void nro_gm110_load(void);
+extern void nro_gm112_load(void);
+extern void nro_gm115_load(void);
+extern void nro_gm116_load(void);
+extern void nro_gm121_load(void);
+extern void nro_gm124_load(void);
+extern void nro_gm127_load(void);
+extern void nro_gm130_load(void);
+extern void nro_gm134_load(void);
+extern void nro_gm135_load(void);
+extern void nro_gm139_load(void);
+
+uint32_t nn_ro_get_buffer_size(uint64_t out_size, uint64_t nro_image)
+{
+    uint32_t bss_size = 0x10000u;
+    if (nro_image) {
+        const uint8_t *hdr = (const uint8_t *)guest_ptr(nro_image);
+        if (hdr[0x10] == 'N' && hdr[0x11] == 'R' && hdr[0x12] == 'O' && hdr[0x13] == '0') {
+            uint32_t b = *(const uint32_t *)(hdr + 0x38);
+            if (b > 0 && b < 0x10000000u) bss_size = b;
+        }
+    }
+    if (out_size) *(uint64_t *)guest_ptr(out_size) = (uint64_t)bss_size;
+    return 0;
+}
+
+uint32_t nn_ro_load_module(uint64_t module, uint64_t nro_image,
+                           uint64_t bss_buf, uint64_t bss_size, int32_t flag)
+{
+    (void)module; (void)bss_buf; (void)bss_size; (void)flag;
+    uint32_t nro_size = 0;
+    if (nro_image) {
+        const uint8_t *hdr = (const uint8_t *)guest_ptr(nro_image);
+        if (hdr[0x10] == 'N' && hdr[0x11] == 'R' && hdr[0x12] == 'O' && hdr[0x13] == '0') {
+            nro_size = *(const uint32_t *)(hdr + 0x18);
+        }
+    }
+    fprintf(stderr, "nn::ro::LoadModule: nro_image=0x%llx size=0x%x\n",
+            (unsigned long long)nro_image, nro_size);
+    if (nro_size == 0x4000u) {
+        nro_boot_load();
+    } else if (nro_size == 0x55000u) {
+        nro_sq501_load();
+    } else if (nro_size == 0x88000u) {
+        extern void nn_debug_spin_notify_sq502(void);
+        nro_sq502_load();
+        nn_debug_spin_notify_sq502();
+    } else if (nro_size == 0x8000u) {
+        nro_gameinst_load();
+    } else if (nro_size == 0x25000u) {
+        nro_md604_load();
+    } else if (nro_size == 0x52000u) {
+        nro_md610_load();
+    } else if (nro_size == 0x9f000u) {
+        extern void nn_debug_spin_notify_md612(void);
+        extern void nvn_replay_set_uititle_active(int active);
+        nvn_replay_set_uititle_active(0);
+        nro_md612_load();
+        nn_debug_spin_notify_md612();
+        nn_movie_open("Contents:/movie/movie/MC_12s00.mp4", 640, 360, 1);
+    } else if (nro_size == 0x40000u) {
+        nro_gm107_load();
+        nn_movie_open("Contents:/movie/movie/MC_12s00.mp4", 640, 360, 1);
+    } else if (nro_size == 0x48000u) {
+        nro_gm102_load();
+    } else if (nro_size == 0x6f000u) {
+        nro_gm111_load();
+    } else if (nro_size == 0xc2000u) {
+        nro_gm113_load();
+    } else if (nro_size == 0x10d000u) {
+        nro_gm136_load();
+    } else if (nro_size == 0xa1000u) {
+        nro_gm105_load();
+    } else if (nro_size == 0x57000u) {
+        uint32_t nro_bss = nro_image ? *(const uint32_t *)((const uint8_t *)guest_ptr(nro_image) + 0x38) : 0;
+        if (nro_bss == 0) nro_gm110_load();
+        else              nro_gm115_load();
+    } else if (nro_size == 0x12e000u) {
+        nro_gm112_load();
+    } else if (nro_size == 0x2c000u) {
+        nro_gm116_load();
+    } else if (nro_size == 0x34000u) {
+        nro_gm121_load();
+    } else if (nro_size == 0x4d000u) {
+        nro_gm124_load();
+    } else if (nro_size == 0x3d000u) {
+        nro_gm127_load();
+    } else if (nro_size == 0x36000u) {
+        nro_gm130_load();
+    } else if (nro_size == 0x5b000u) {
+        nro_gm134_load();
+    } else if (nro_size == 0x5a000u) {
+        nro_gm135_load();
+    } else if (nro_size == 0x56000u) {
+        nro_gm139_load();
+    } else {
+        fprintf(stderr, "nn::ro::LoadModule: WARNING unknown nro_size=0x%x (not lifted yet!)\n", nro_size);
+    }
+    return 0;
+}
+
+/* ---- nn::swkbd Software Keyboard HLE ---- */
+
+static int g_swkbd_call_idx = 0;
+
+int nn_swkbd_get_count(void) { return g_swkbd_call_idx; }
+
+uint32_t nn_swkbd_show_keyboard(uint64_t a0, uint64_t a1)
+{
+    static const char *names[] = { "Player 1", "Player 2", "Player 3", "Player 4",
+                                   "Player 5", "Player 6", "Player 7", "Player 8" };
+    const char *name = names[g_swkbd_call_idx % 8];
+    g_swkbd_call_idx++;
+    if (a0) {
+        uint64_t ptr = *(const uint64_t *)guest_ptr(a0);
+        uint64_t bsz = *(const uint64_t *)guest_ptr(a0 + 8);
+        uint8_t use_utf8 = a1 ? *(const uint8_t *)guest_ptr(a1 + 0x3D6) : 1;
+        fprintf(stderr, "[nn::swkbd::ShowKeyboard] #%d ptr=0x%llx bsz=%llu use_utf8=%u -> \"%s\"\n",
+                g_swkbd_call_idx, (unsigned long long)ptr, (unsigned long long)bsz, use_utf8, name);
+        if (ptr && bsz >= 16) {
+            char *dst = (char *)guest_ptr(ptr);
+            size_t n = strlen(name);
+            if (n >= bsz) n = (size_t)bsz - 1;
+            memcpy(dst, name, n);
+            dst[n] = '\0';
+        }
+    }
+    return 0; /* nn::ResultSuccess */
 }

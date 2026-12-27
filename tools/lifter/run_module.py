@@ -10,6 +10,7 @@ Run:
     python tools/lifter/run_module.py <elf> [--limit N] [--keep DIR] [--timeout S]
 """
 import argparse
+import json
 import os
 import re
 import struct
@@ -24,9 +25,10 @@ sys.path.insert(0, str(HERE.parent))
 
 from coverage import _function_starts, _text_section
 from lift import Lifter
-from lift_module import lift_module, module_functions
+from lift_module import lift_module, module_functions, Image, _fill_table
+from jumptables import TableFinder, JumpTable
 
-CLANG = r'D:/Games/mentahan/B2recomp-builder-26c45d7/B2recomp/deps/llvm-mingw/bin/clang.exe'
+CLANG = r'd:/Games/onetwoswitch-recomp/deps/llvm-mingw/bin/clang.exe'
 
 
 def entry_point(elf_path, limit):
@@ -49,33 +51,591 @@ HARNESS = r'''
 #include <windows.h>
 #endif
 
+extern void report_caller(const Ctx *c);
 extern void register_module_%(module)s(void);
 extern void register_imports(void);
 extern void register_extras(void);
 extern int load_extras(const char *main_image);
 void %(entry_fn)s(Ctx *c);
 
-static jmp_buf g_stop;
-static Ctx *g_ctx;
-static Ctx *g_live;   /* the context the entry is running in, for the progress report */
+static _Thread_local jmp_buf g_stop;
+static _Thread_local Ctx *g_ctx;
+static _Thread_local int g_is_worker = 0;
+static _Thread_local uint32_t g_thread_id = 1;
+static Ctx *g_live;   /* the main context, for the progress report */
+
+static uint32_t g_next_handle = 0xe000;
+static uint64_t g_heap_size = 0;
+
+#ifdef _WIN32
+typedef struct {
+    uint32_t handle;
+    uint32_t tid;
+    uint64_t entry;
+    uint64_t arg;
+    uint64_t stack;
+    uint64_t tcb;
+    HANDLE hThread;
+} GuestThread;
+
+static GuestThread g_threads[64];
+static int g_thread_count = 0;
+static CRITICAL_SECTION g_arb_cs;
+static CONDITION_VARIABLE g_arb_cv;
+static CONDITION_VARIABLE g_cond_cv;
+static CONDITION_VARIABLE g_addr_cv;
+static volatile uint64_t g_cond_gen = 0;
+static int g_sync_inited = 0;
+
+static inline uint64_t qpc_now_us(void)
+{
+    static LARGE_INTEGER s_freq = {0};
+    if (!s_freq.QuadPart) QueryPerformanceFrequency(&s_freq);
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    uint64_t q = (uint64_t)now.QuadPart;
+    uint64_t f = (uint64_t)s_freq.QuadPart;
+    return (q / f) * 1000000ULL + ((q % f) * 1000000ULL) / f;
+}
+
+static void ensure_sync_init(void)
+{
+    if (!g_sync_inited) {
+        InitializeCriticalSection(&g_arb_cs);
+        InitializeConditionVariable(&g_arb_cv);
+        InitializeConditionVariable(&g_cond_cv);
+        InitializeConditionVariable(&g_addr_cv);
+        g_sync_inited = 1;
+    }
+}
+
+static DWORD WINAPI guest_worker_proc(LPVOID param)
+{
+    GuestThread *gt = (GuestThread *)param;
+    Ctx wc;
+    memset(&wc, 0, sizeof wc);
+    g_is_worker = 1;
+    g_thread_id = gt->tid;
+    memset(guest_ptr(gt->tcb), 0, 0x2000);
+    *(uint64_t *)guest_ptr(gt->tcb + 0x1f8) = gt->tcb + 0x1000;
+    *(uint32_t *)guest_ptr(gt->tcb + 0x1000 + 0x1b0) = gt->handle;
+    guest_set_tpidrro(gt->tcb);
+    wc.sp = gt->stack;
+    wc.x[0] = gt->arg;
+    g_ctx = &wc;
+    if (setjmp(g_stop) == 0) {
+        call_at(&wc, gt->entry);
+    } else {
+        fflush(stdout);
+        ExitProcess(1);
+    }
+    return 0;
+}
+#endif
+
+static DWORD timeout_ns_to_ms(int64_t ns)
+{
+    if (ns < 0) return INFINITE;
+    if (ns == 0) return 0;
+    uint64_t ms = (uint64_t)ns / 1000000ULL;
+    if (ms == 0) ms = 1;
+    if (ms > 0x7fffffffULL) return INFINITE;
+    return (DWORD)ms;
+}
 
 void guest_svc(Ctx *c, uint64_t number)
 {
-    printf("stopped: system call #%%llu\n", (unsigned long long)number);
-    g_ctx = c;
-    longjmp(g_stop, 1);
+    switch (number) {
+    case 0x01: { /* svcSetHeapSize(size) -> w0 result, x1 address */
+        uint64_t size = c->x[1];
+        if (size > 0x0c000000ULL) { c->x[0] = 0xd001ULL; return; }
+        if (size > g_heap_size)
+            memset(guest_ptr(0x10000000ULL + g_heap_size), 0, (size_t)(size - g_heap_size));
+        g_heap_size = size;
+        c->x[0] = 0;
+        c->x[1] = 0x10000000ULL;
+        return;
+    }
+    case 0x02: case 0x03: case 0x04: case 0x05: /* memory permission / attribute / map */
+    case 0x0d: case 0x0f:                       /* SetThreadPriority, SetThreadCoreMask */
+    case 0x11: case 0x12:                       /* SignalEvent, ClearEvent */
+    case 0x13: case 0x14:                       /* Map/UnmapSharedMemory */
+    case 0x15: { /* svcCreateTransferMemory(out handle, addr, size, perm) */
+        uint32_t h = g_next_handle++;
+        c->x[0] = 0;
+        c->x[1] = h;
+        return;
+    }
+    case 0x16: case 0x17: case 0x19: case 0x36: /* CloseHandle, ResetSignal, CancelSync, SyncPreemption */
+        c->x[0] = 0;
+        return;
+    case 0x2c: /* MapPhysicalMemory(addr, size) */
+        c->x[0] = guest_commit(c->x[0], c->x[1]) ? 0 : 0xce01ULL;
+        return;
+    case 0x2d: /* UnmapPhysicalMemory(addr, size) */
+        guest_decommit(c->x[0], c->x[1]);
+        c->x[0] = 0;
+        return;
+    case 0x1a: { /* ArbitrateLock(wait_tag, addr, self_tag) */
+        uint32_t wait_tag = (uint32_t)c->x[0];
+        uint64_t addr = c->x[1];
+        uint32_t self_tag = (uint32_t)c->x[2];
+        if (addr < 0x10000ULL) {
+            printf("stopped: svcArbitrateLock on invalid address %%#llx\n",
+                   (unsigned long long)addr);
+            if (g_live) report_caller(g_live);
+            fflush(stdout);
+            g_ctx = c;
+            longjmp(g_stop, 1);
+        }
+#ifdef _WIN32
+        ensure_sync_init();
+        EnterCriticalSection(&g_arb_cs);
+        uint32_t *m = (uint32_t *)guest_ptr(addr);
+        for (;;) {
+            uint32_t cur = __atomic_load_n(m, __ATOMIC_ACQUIRE);
+            if (cur == 0) {
+                if (__atomic_compare_exchange_n(m, &cur, self_tag, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                    break;
+                continue;
+            }
+            if ((cur & 0x3fffffffu) == self_tag)
+                break;
+            if (!(cur & 0x40000000u))
+                __atomic_compare_exchange_n(m, &cur, cur | 0x40000000u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+            SleepConditionVariableCS(&g_arb_cv, &g_arb_cs, 5);
+        }
+        LeaveCriticalSection(&g_arb_cs);
+#else
+        (void)wait_tag; (void)self_tag;
+#endif
+        c->x[0] = 0;
+        return;
+    }
+    case 0x1b: { /* ArbitrateUnlock(addr) */
+        uint64_t addr = c->x[0];
+#ifdef _WIN32
+        ensure_sync_init();
+        EnterCriticalSection(&g_arb_cs);
+        if (addr >= 0x10000ULL) {
+            *(volatile uint32_t *)guest_ptr(addr) = 0;
+        }
+        WakeAllConditionVariable(&g_arb_cv);
+        LeaveCriticalSection(&g_arb_cs);
+#else
+        (void)addr;
+#endif
+        c->x[0] = 0;
+        return;
+    }
+    case 0x06: { /* svcQueryMemory(out MemoryInfo *info, out u32 *page_info, u64 addr) */
+        uint64_t out_ptr = c->x[0];
+        uint64_t qaddr = c->x[2];
+        if (out_ptr && (out_ptr < 0x20000000ULL || (out_ptr >= 0x400000000ULL && out_ptr < 0x1400000000ULL))) {
+            uint64_t *mi = (uint64_t *)guest_ptr(out_ptr);
+            memset(mi, 0, 40);
+            if (qaddr >= 0x1f000000ULL && qaddr < 0x1f800000ULL) {
+                /* StackRegion alias window (below GUEST_TCB 0x1f800000): report Free */
+                mi[0] = 0x1f000000ULL;
+                mi[1] = 0x00800000ULL;
+            } else if (qaddr >= 0x18000000ULL && qaddr < 0x1f000000ULL) {
+                mi[0] = 0x18000000ULL;
+                mi[1] = 0x07000000ULL;
+            } else if (qaddr >= 0x20000000ULL) {
+                mi[0] = qaddr & ~0xfffULL;
+                mi[1] = 0x10000000ULL;
+            } else {
+                mi[0] = qaddr & ~0xfffULL;
+                mi[1] = 0x1000ULL;
+            }
+        }
+        c->x[0] = 0;
+        c->x[1] = 0;
+        return;
+    }
+    case 0x0c: /* svcGetThreadPriority */
+        c->x[0] = 0;
+        c->x[1] = 44; /* default Switch main thread priority */
+        return;
+    case 0x0e: /* svcGetThreadCoreMask */
+        c->x[0] = 0;
+        c->x[1] = 0; /* ideal core */
+        c->x[2] = 7; /* affinity mask: cores 0..2 */
+        return;
+    case 0x08: { /* CreateThread(out handle, entry, arg, stack, prio, core) */
+#ifdef _WIN32
+        ensure_sync_init();
+        EnterCriticalSection(&g_arb_cs);
+        uint32_t h = g_next_handle++;
+        int idx = g_thread_count < 64 ? g_thread_count++ : -1;
+        if (idx >= 0) {
+            GuestThread *gt = &g_threads[idx];
+            gt->handle = h;
+            gt->tid = (uint32_t)(idx + 2);
+            gt->entry = c->x[1];
+            gt->arg = c->x[2];
+            gt->stack = c->x[3];
+            gt->tcb = 0x1f804000ULL + (uint64_t)idx * 0x2000ULL;
+            gt->hThread = CreateThread(NULL, 16u << 20, guest_worker_proc, gt, CREATE_SUSPENDED, NULL);
+        }
+        LeaveCriticalSection(&g_arb_cs);
+        printf("  svcCreateThread: entry=%%#llx arg=%%#llx stack=%%#llx -> handle %%#x\n",
+               (unsigned long long)c->x[1], (unsigned long long)c->x[2],
+               (unsigned long long)c->x[3], h);
+        fflush(stdout);
+        c->x[0] = 0;
+        c->x[1] = h;
+#else
+        uint32_t h = g_next_handle++;
+        c->x[0] = 0;
+        c->x[1] = h;
+#endif
+        return;
+    }
+    case 0x09: { /* StartThread */
+        uint32_t h = (uint32_t)c->x[0];
+        printf("  svcStartThread: handle %%#x (real host thread)\n", (unsigned)h);
+        fflush(stdout);
+#ifdef _WIN32
+        ensure_sync_init();
+        EnterCriticalSection(&g_arb_cs);
+        for (int i = 0; i < g_thread_count; i++) {
+            if (g_threads[i].handle == h && g_threads[i].hThread) {
+                ResumeThread(g_threads[i].hThread);
+                break;
+            }
+        }
+        LeaveCriticalSection(&g_arb_cs);
+#endif
+        c->x[0] = 0;
+        return;
+    }
+    case 0x0a: /* ExitThread */
+#ifdef _WIN32
+        ExitThread(0);
+#endif
+        return;
+    case 0x0b: { /* SleepThread(ns) */
+#ifdef _WIN32
+        int64_t ns = (int64_t)c->x[0];
+        if (ns <= 0) SwitchToThread();
+        else {
+            DWORD ms = (DWORD)((uint64_t)ns / 1000000ULL);
+            Sleep(ms == 0 ? 1 : (ms > 50 ? 50 : ms));
+        }
+#endif
+        return;
+    }
+    case 0x10: /* GetCurrentProcessorNumber */
+        c->x[0] = 0;
+        return;
+    case 0x18: { /* WaitSynchronization(handles=x1, num_handles=w2, timeout_ns=x3) */
+        uint32_t num = (uint32_t)c->x[2];
+        int64_t timeout_ns = (int64_t)c->x[3];
+#ifdef _WIN32
+        if (num > 0 && c->x[1] && c->x[1] < 0x1400000000ULL) {
+            const uint32_t *hs = (const uint32_t *)guest_ptr(c->x[1]);
+            uint32_t nchk = num > 64 ? 64 : num;
+            for (uint32_t i = 0; i < nchk; i++) {
+                if (hs[i] == 0x0000f001u) {
+                    extern int nnaudio_wait_renderer_event(int64_t timeout_ns);
+                    if (nnaudio_wait_renderer_event(timeout_ns)) {
+                        c->x[0] = 0;
+                        c->x[1] = (uint64_t)i;
+                    } else {
+                        c->x[0] = 0xea01ULL;
+                        c->x[1] = 0;
+                    }
+                    return;
+                }
+            }
+        }
+        if (num > 0) {
+            if (timeout_ns != 0) SwitchToThread();
+        } else if (timeout_ns < 0) {
+            Sleep(4);
+        }
+#endif
+        if (num == 0) {
+            c->x[0] = (timeout_ns < 0) ? 0xec01ULL : 0xea01ULL;
+        } else {
+            c->x[0] = 0;
+        }
+        c->x[1] = 0;
+        return;
+    }
+    case 0x1c: { /* WaitProcessWideKeyAtomic(mutex_addr, cond_addr, self_tag, timeout_ns) */
+#ifdef _WIN32
+        uint64_t maddr = c->x[0];
+        uint64_t cvaddr = c->x[1];
+        uint32_t self_tag = (uint32_t)c->x[2];
+        int64_t timeout_ns = (int64_t)c->x[3];
+        ensure_sync_init();
+        EnterCriticalSection(&g_arb_cs);
+        if (cvaddr >= 0x10000ULL) {
+            *(volatile uint32_t *)guest_ptr(cvaddr) += 1;
+        }
+        if (maddr >= 0x10000ULL) {
+            *(volatile uint32_t *)guest_ptr(maddr) = 0;
+            WakeAllConditionVariable(&g_arb_cv);
+        }
+        uint64_t gen = g_cond_gen;
+        DWORD ms = timeout_ns_to_ms(timeout_ns);
+        BOOL ok = TRUE;
+        if (timeout_ns < 0) {
+            while (g_cond_gen == gen)
+                SleepConditionVariableCS(&g_cond_cv, &g_arb_cs, 50);
+            ok = TRUE;
+        } else if (ms == 0) {
+            ok = FALSE;
+        } else {
+            ok = SleepConditionVariableCS(&g_cond_cv, &g_arb_cs, ms);
+            if (!ok && g_cond_gen != gen) ok = TRUE;
+        }
+        if (cvaddr >= 0x10000ULL) {
+            volatile uint32_t *cvp = (volatile uint32_t *)guest_ptr(cvaddr);
+            if (*cvp > 0) *cvp -= 1;
+        }
+        if (maddr >= 0x10000ULL) {
+            uint32_t *m = (uint32_t *)guest_ptr(maddr);
+            for (;;) {
+                uint32_t cur = __atomic_load_n(m, __ATOMIC_ACQUIRE);
+                if (cur == 0) {
+                    if (__atomic_compare_exchange_n(m, &cur, self_tag, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                        break;
+                    continue;
+                }
+                if ((cur & 0x3fffffffu) == self_tag)
+                    break;
+                if (!(cur & 0x40000000u))
+                    __atomic_compare_exchange_n(m, &cur, cur | 0x40000000u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+                SleepConditionVariableCS(&g_arb_cv, &g_arb_cs, 5);
+            }
+        }
+        LeaveCriticalSection(&g_arb_cs);
+        c->x[0] = ok ? 0 : 0xea01ULL;
+#else
+        c->x[0] = (int64_t)c->x[3] < 0 ? 0 : 0xea01ULL;
+#endif
+        return;
+    }
+    case 0x1d: { /* SignalProcessWideKey(cond_addr, count) */
+#ifdef _WIN32
+        ensure_sync_init();
+        EnterCriticalSection(&g_arb_cs);
+        g_cond_gen++;
+        WakeAllConditionVariable(&g_cond_cv);
+        LeaveCriticalSection(&g_arb_cs);
+#endif
+        c->x[0] = 0;
+        return;
+    }
+    case 0x34: { /* WaitForAddress(addr, arb_type, value, timeout_ns) */
+#ifdef _WIN32
+        uint64_t addr = c->x[0];
+        uint32_t arb_type = (uint32_t)c->x[1];
+        int32_t val = (int32_t)c->x[2];
+        int64_t timeout_ns = (int64_t)c->x[3];
+        ensure_sync_init();
+        EnterCriticalSection(&g_arb_cs);
+        volatile int32_t *p = (volatile int32_t *)guest_ptr(addr);
+        int cond = (arb_type == 2) ? (*p == val) : (*p < val);
+        if (!cond) {
+            LeaveCriticalSection(&g_arb_cs);
+            c->x[0] = 0xfa01ULL; /* ResultInvalidState */
+            return;
+        }
+        if (arb_type == 1) (*p)--;
+        DWORD ms = timeout_ns_to_ms(timeout_ns);
+        BOOL ok = TRUE;
+        if (ms == 0) {
+            ok = FALSE;
+        } else {
+            uint64_t t_start_us = qpc_now_us();
+            uint64_t t_end_us = (ms == INFINITE) ? 0 : (t_start_us + (uint64_t)ms * 1000ULL);
+            while ((arb_type == 2) ? (*p == val) : (*p < val)) {
+                if (!g_is_worker) {
+                    LeaveCriticalSection(&g_arb_cs);
+                    { extern void window_poll_events(void); window_poll_events(); }
+                    EnterCriticalSection(&g_arb_cs);
+                    if (!((arb_type == 2) ? (*p == val) : (*p < val))) break;
+                    /* Fast wakeup for main thread display sync wait (Vulkan swapchain paces to 60 Hz) */
+                    {
+                        extern int nvn_replay_has_drawn(void);
+                        uint64_t max_wait_us = nvn_replay_has_drawn() ? 1000ULL : 16000ULL;
+                        if (ms == INFINITE && addr >= 0x400000000ULL && addr < 0x1400000000ULL && (qpc_now_us() - t_start_us) >= max_wait_us) break;
+                    }
+                }
+                DWORD rem = 1;
+                if (ms != INFINITE) {
+                    uint64_t now_us = qpc_now_us();
+                    if (now_us >= t_end_us) { ok = FALSE; break; }
+                    uint64_t left_ms = (t_end_us - now_us + 999ULL) / 1000ULL;
+                    if (left_ms < rem) rem = (DWORD)left_ms;
+                }
+                if (!SleepConditionVariableCS(&g_addr_cv, &g_arb_cs, rem)) {
+                    if (GetLastError() == ERROR_TIMEOUT && ms != INFINITE && qpc_now_us() >= t_end_us) { ok = FALSE; break; }
+                }
+            }
+        }
+        LeaveCriticalSection(&g_arb_cs);
+        c->x[0] = ok ? 0 : 0xea01ULL;
+#else
+        c->x[0] = 0;
+#endif
+        return;
+    }
+    case 0x35: { /* SignalToAddress(addr, sig_type, value, count) */
+#ifdef _WIN32
+        uint64_t addr = c->x[0];
+        uint32_t sig_type = (uint32_t)c->x[1];
+        int32_t val = (int32_t)c->x[2];
+        ensure_sync_init();
+        EnterCriticalSection(&g_arb_cs);
+        volatile int32_t *p = (volatile int32_t *)guest_ptr(addr);
+        if (sig_type == 1) {
+            if (*p == val) (*p)++;
+        } else if (sig_type == 2) {
+            if (*p == val) (*p) = val - 1;
+        }
+        WakeAllConditionVariable(&g_addr_cv);
+        LeaveCriticalSection(&g_arb_cs);
+#endif
+        c->x[0] = 0;
+        return;
+    }
+    case 0x1e: /* GetSystemTick */
+        c->x[0] = guest_tick();
+        return;
+    case 0x1f: { /* ConnectToNamedPort */
+        const char *name = c->x[1] ? (const char *)guest_ptr(c->x[1]) : "";
+        uint32_t h = g_next_handle++;
+        printf("  svcConnectToNamedPort: \"%%.12s\" -> handle %%#x\n", name, h);
+        c->x[0] = 0; c->x[1] = h;
+        return;
+    }
+    case 0x25: /* svcGetThreadId */
+        c->x[0] = 0;
+        c->x[1] = g_thread_id;
+        return;
+    case 0x26: { /* svcBreak */
+        printf("stopped: svcBreak reason=%%#llx info_ptr=%%#llx size=%%#llx\n",
+               (unsigned long long)c->x[0],
+               (unsigned long long)c->x[1],
+               (unsigned long long)c->x[2]);
+        if (c->x[1] && c->x[1] < 0x20000000ULL) {
+            printf("  svcBreak info raw: ");
+            for (int i = 0; i < 32 && i < (int)c->x[2]; i++)
+                printf("%%02x ", ((const unsigned char*)guest_ptr(c->x[1]))[i]);
+            printf("\n");
+        }
+        {
+            Ctx *cur = c ? c : g_live;
+            if (cur) {
+                printf("  the guest (tid=%%u) was at pc=%%#llx lr=%%#llx sp=%%#llx x0=%%#llx x1=%%#llx x2=%%#llx\n",
+                       g_thread_id, (unsigned long long)cur->pc, (unsigned long long)cur->x[30],
+                       (unsigned long long)cur->sp, (unsigned long long)cur->x[0],
+                       (unsigned long long)cur->x[1], (unsigned long long)cur->x[2]);
+                report_caller(cur);
+                printf("  regs: x19=%%#llx x20=%%#llx x21=%%#llx x22=%%#llx x23=%%#llx x24=%%#llx\n",
+                       (unsigned long long)cur->x[19], (unsigned long long)cur->x[20],
+                       (unsigned long long)cur->x[21], (unsigned long long)cur->x[22],
+                       (unsigned long long)cur->x[23], (unsigned long long)cur->x[24]);
+                for (int r = 19; r <= 24; r++) {
+                    uint64_t a = cur->x[r];
+                    if (a >= 0x100000ULL && a < 0x20000000ULL) {
+                        const char *s = (const char *)guest_ptr(a);
+                        if (s[0] >= 0x20 && s[0] < 0x7f)
+                            printf("    str(x%%d): %%.120s\n", r, s);
+                    }
+                }
+                uint64_t fp = cur->x[29];
+                printf("  guest stack frames:\n");
+                for (int f = 0; f < 20 && fp >= 0x10000000ULL && fp < 0x20000000ULL; f++) {
+                    uint64_t lr = *(const uint64_t *)guest_ptr(fp + 8);
+                    uint64_t next_fp = *(const uint64_t *)guest_ptr(fp);
+                    printf("    frame[%%d]: fp=%%#llx lr=%%#llx\n", f, (unsigned long long)fp, (unsigned long long)lr);
+                    fp = next_fp;
+                }
+            }
+        }
+        fflush(stdout);
+        g_ctx = c;
+        longjmp(g_stop, 1);
+    }
+    case 0x27: { /* OutputDebugString */
+        uint64_t len = c->x[1] > 4096 ? 4096 : c->x[1];
+        if (c->x[0] && c->x[0] < 0x20000000ULL)
+            printf("  [guest] %%.*s\n", (int)len, (const char *)guest_ptr(c->x[0]));
+        fflush(stdout);
+        c->x[0] = 0;
+        return;
+    }
+    case 0x29: { /* svcGetInfo */
+        uint32_t id0 = (uint32_t)c->x[1];
+        uint64_t val = 0;
+        switch (id0) {
+            case 0x0: val = 0xfULL; break; /* CoreMask */
+            case 0x1: val = ~0ULL; break;  /* PriorityMask */
+            case 0x2: val = 0x400000000ULL; break; /* AliasRegionAddress (16GB, above IMP/MISSING_BASE) */
+            case 0x3: val = 0x1000000000ULL; break; /* AliasRegionSize (64GB for VAMM) */
+            case 0x4: val = 0x10000000ULL; break; /* HeapRegionAddress */
+            case 0x5: val = 0x0c000000ULL; break; /* HeapRegionSize */
+            case 0x6: val = 0xc0000000ULL; break; /* TotalMemorySize (3GB) */
+            case 0x7: val = 0x02000000ULL + g_heap_size; break; /* UsedMemorySize */
+            case 0x8: val = 0; break; /* IsCurrentProcessBeingDebugged */
+            case 0xb: val = 0x9e3779b97f4a7c15ULL; break; /* RandomEntropy */
+            case 0xc: val = 0; break; /* AslrRegionAddress */
+            case 0xd: val = 0x20000000ULL; break; /* AslrRegionSize */
+            case 0xe: val = 0x1f000000ULL; break; /* StackRegionAddress */
+            case 0xf: val = 0x00800000ULL; break; /* StackRegionSize (8MB below GUEST_TCB) */
+            case 0x10: val = 0x01000000ULL; break; /* SystemResourceSizeTotal (16MB: VirtualAddressMemory enabled) */
+            case 0x11: val = 0; break; /* SystemResourceSizeUsed */
+            case 0x12: val = 0x01006f900bf8e000ULL; break; /* ProgramId */
+            case 0x14: val = 0; break; /* UserExceptionContextAddress */
+            case 0x15: val = 0xc0000000ULL; break; /* TotalNonSystemMemorySize (3GB) */
+            case 0x16: val = 0x02000000ULL + g_heap_size; break; /* UsedNonSystemMemorySize */
+            default:
+                val = 0;
+                break;
+        }
+        c->x[0] = 0; /* Result success */
+        c->x[1] = val;
+        return;
+    }
+    default:
+        printf("stopped: system call #%%llu\n", (unsigned long long)number);
+        g_ctx = c;
+        longjmp(g_stop, 1);
+    }
 }
 
 void guest_bad_call(uint64_t address)
 {
     printf("stopped: call to %%#llx, which no module defines\n",
            (unsigned long long)address);
+    if (g_live) {
+        printf("  the guest was at pc=%%#llx lr=%%#llx x0=%%#llx x1=%%#llx x2=%%#llx\n",
+               (unsigned long long)g_live->pc, (unsigned long long)g_live->x[30],
+               (unsigned long long)g_live->x[0], (unsigned long long)g_live->x[1],
+               (unsigned long long)g_live->x[2]);
+        report_caller(g_live);
+    }
+    fflush(stdout);
     longjmp(g_stop, 1);
 }
 
 void guest_missing_import(const char *name)
 {
     printf("stopped: the import %%s, which the runtime does not provide\n", name);
+    if (g_live) {
+        printf("  the guest was at pc=%%#llx lr=%%#llx x0=%%#llx x1=%%#llx x2=%%#llx\n",
+               (unsigned long long)g_live->pc, (unsigned long long)g_live->x[30],
+               (unsigned long long)g_live->x[0], (unsigned long long)g_live->x[1],
+               (unsigned long long)g_live->x[2]);
+        report_caller(g_live);
+    }
+    fflush(stdout);
     longjmp(g_stop, 1);
 }
 
@@ -87,11 +647,27 @@ static LONG WINAPI on_fault(EXCEPTION_POINTERS *e)
     ULONG_PTR at = 0;
     if (e->ExceptionRecord->NumberParameters >= 2)
         at = e->ExceptionRecord->ExceptionInformation[1];
-    printf("stopped: %%s at %%#llx (in host code %%#llx)\n",
+    ULONG_PTR gbase = (ULONG_PTR)guest_ptr(0);
+    printf("stopped: %%s at %%#llx (guest_off=%%#llx, tid=%%u, in host code %%#llx, rva=%%#llx)\n",
            code == 0xc0000005 ? "an access to memory the guest does not have"
                               : "an exception",
            (unsigned long long)at,
-           (unsigned long long)(ULONG_PTR)e->ExceptionRecord->ExceptionAddress);
+           (unsigned long long)(at - gbase),
+           g_thread_id,
+           (unsigned long long)(ULONG_PTR)e->ExceptionRecord->ExceptionAddress,
+           (unsigned long long)((ULONG_PTR)e->ExceptionRecord->ExceptionAddress - (ULONG_PTR)GetModuleHandleA(NULL)));
+    Ctx *fc = g_ctx ? g_ctx : g_live;
+    if (fc) {
+        printf("  the guest was at pc=%%#llx lr=%%#llx x0=%%#llx x1=%%#llx x2=%%#llx\n",
+               (unsigned long long)fc->pc, (unsigned long long)fc->x[30],
+               (unsigned long long)fc->x[0], (unsigned long long)fc->x[1],
+               (unsigned long long)fc->x[2]);
+        printf("  x8=%%#llx x9=%%#llx x19=%%#llx x21=%%#llx x24=%%#llx sp=%%#llx\n",
+               (unsigned long long)fc->x[8], (unsigned long long)fc->x[9],
+               (unsigned long long)fc->x[19], (unsigned long long)fc->x[21],
+               (unsigned long long)fc->x[24], (unsigned long long)fc->sp);
+        report_caller(fc);
+    }
     fflush(stdout);
     return EXCEPTION_EXECUTE_HANDLER;
 }
@@ -142,6 +718,7 @@ static DWORD WINAPI progress(LPVOID unused)
         printf("  still running: pc=%%#llx lr=%%#llx x0=%%#llx\n",
                (unsigned long long)g_live->pc, (unsigned long long)g_live->x[30],
                (unsigned long long)g_live->x[0]);
+        report_caller(g_live);
         fflush(stdout);
     }
     return 0;
@@ -163,7 +740,21 @@ static int run(const char *image)
     c.sp = 0x%(stack)s;
     register_module_%(module)s();
     register_extras();
+#ifdef HAS_GROWN
+    { extern void register_grown(void); register_grown(); }
+#endif
     register_imports();
+    {
+        extern void dispatch_set_nvn_handler(void (*fn)(void *ctx, uint64_t addr));
+        extern void nvn_guest_dispatch(void *ctx, uint64_t addr);
+        dispatch_set_nvn_handler(nvn_guest_dispatch);
+    }
+    {
+        extern void nnfs_set_romfs_root(const char *path);
+        extern int nnfs_mount_rom(const char *name);
+        nnfs_set_romfs_root("d:/Games/onetwoswitch-recomp/game_data/romfs");
+        nnfs_mount_rom("romfs");
+    }
     printf("calling the entry point %%s\n", "%(entry_fn)s");
     fflush(stdout);
     g_live = &c;
@@ -171,7 +762,7 @@ static int run(const char *image)
     CreateThread(NULL, 0, progress, NULL, 0, NULL);
 #endif
     if (setjmp(g_stop) == 0) {
-        %(entry_fn)s(&c);
+        %(startup_call)s%(entry_fn)s(&c);%(main_call)s
         printf("returned: x0=%%#llx pc=%%#llx\n",
                (unsigned long long)c.x[0], (unsigned long long)c.pc);
         return 0;
@@ -192,6 +783,8 @@ static DWORD WINAPI thread_main(LPVOID unused)
 
 int main(int argc, char **argv)
 {
+    extern unsigned int __stdcall timeBeginPeriod(unsigned int uPeriod);
+    timeBeginPeriod(1);
     g_image = argc > 1 ? argv[1] : "image.bin";
     SetUnhandledExceptionFilter(on_fault);
     /* the guest's calls are host calls, so the stack has to be deep */
@@ -438,11 +1031,12 @@ def entry_addresses(elf_dir, low, high):
 
 
 def module_symbols(elf_dir):
-    """The functions the modules export, as name -> (module, address).
+    """The symbols the modules export, as name -> (module, address, type).
 
-    A module asks the others for functions by name: the import table says the name and
-    the module that defines it has it in its own symbol table. The first module in
-    alphabetical order wins, which for these dumps is always the one that owns it.
+    A module asks the others for functions and data objects by name: the import table
+    and relocations say the name and the module that defines it has it in its own symbol
+    table. The first module in alphabetical order wins, which for these dumps is always
+    the one that owns it.
     """
     found = {}
     for path in sorted(Path(elf_dir).glob('*.elf')):
@@ -457,16 +1051,36 @@ def module_symbols(elf_dir):
             name_at = struct.unpack_from('<I', d, p)[0]
             info = d[p + 4]
             shndx = struct.unpack_from('<H', d, p + 6)[0]
-            if shndx == 0 or (info & 0xf) != 2:      # defined function
+            st_type = info & 0xf
+            if shndx == 0 or (st_type != 1 and st_type != 2):      # defined object or function
                 continue
             address = struct.unpack_from('<Q', d, p + 8)[0]
             end = d.index(b'\0', str_off + name_at)
             name = d[str_off + name_at:end].decode()
-            found.setdefault(name, (path.stem, address))
+            found.setdefault(name, (path.stem, address, st_type))
     return found
 
 
-def lift_from_module(elf_path, base, starts, cap=6000):
+def function_sizes_of(elf_path):
+    """Map of function start offset in .text -> size in bytes from symbol table."""
+    d = Path(elf_path).read_bytes()
+    e_shoff = struct.unpack_from('<Q', d, 0x28)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from('<HHH', d, 58)
+    sizes = {}
+    for i in range(e_shnum):
+        sh = d[e_shoff + i * e_shentsize: e_shoff + (i + 1) * e_shentsize]
+        name_idx, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link = struct.unpack_from('<IIQQQQI', sh, 0)
+        if sh_type in (2, 11):  # SYMTAB / DYNSYM
+            entsize = 24
+            for s_idx in range(sh_size // entsize):
+                sym_bytes = d[sh_offset + s_idx * entsize: sh_offset + (s_idx + 1) * entsize]
+                st_name, st_info, st_other, st_shndx, st_value, st_size = struct.unpack_from('<IBBHQQ', sym_bytes, 0)
+                if (st_info & 0xf) == 2 and st_size > 0:  # STT_FUNC
+                    sizes[st_value] = st_size
+    return sizes
+
+
+def lift_from_module(elf_path, base, starts, cap=6000, skip=None):
     """Lift the functions of another module, at the base it will be loaded at.
 
     The function is lifted the way a module is: from its first instruction to `ret`
@@ -477,24 +1091,48 @@ def lift_from_module(elf_path, base, starts, cap=6000):
     """
     d = Path(elf_path).read_bytes()
     text_off, text_size = _text_section(d)
+    sizes = function_sizes_of(elf_path)
+    image = Image(elf_path)
+    finder = TableFinder()
     lifter = Lifter()
     bodies = {}
     queue = list(starts)
     while queue and len(bodies) < cap:
         at = queue.pop()
-        if at in bodies or at >= text_size:
+        if at in bodies or (skip and at in skip) or at >= text_size:
             continue
-        words = []
-        i = at
-        while i < text_size and len(words) < 4096:
-            w = struct.unpack_from('<I', d, text_off + i)[0]
-            words.append(w)
-            i += 4
-            if w == 0xd65f03c0 or (w & 0xfffffc1f) in (0xd61f0000, 0xd63f0000):
-                break
+        if at in sizes:
+            fn_size = sizes[at]
+            words = [struct.unpack_from('<I', d, text_off + at + k * 4)[0]
+                     for k in range(min(fn_size // 4, 16384))]
+        else:
+            words = []
+            i = at
+            while i < text_size and len(words) < 4096:
+                w = struct.unpack_from('<I', d, text_off + i)[0]
+                words.append(w)
+                i += 4
+                if w == 0xd65f03c0:
+                    break
+                if (w & 0xfffffc1f) == 0xd61f0000 and len(words) <= 4:
+                    break
         if not words:
             continue
-        text = lifter.render(lifter.lift_function(at + base, words))
+
+        pairs = [(at + i * 4, w) for i, w in enumerate(words)]
+        tables = {}
+        for t in finder.find(pairs, at):
+            _fill_table(t, image)
+            tb = JumpTable(t.address + base, t.base + base, t.index, t.width,
+                           t.anchor + base if t.anchor is not None else None,
+                           t.branch + base)
+            tb.entries = [e + base for e in t.entries]
+            tb.reads = [r + base for r in t.reads]
+            tb.default = t.default + base if t.default is not None else None
+            tb.count = t.count
+            tables[tb.branch] = tb
+
+        text = lifter.render(lifter.lift_function(at + base, words, tables))
         bodies[at] = text
         # a call is a direct call to f_<address> or a call through the dispatch table;
         # both name the function by its address with the module's base on it
@@ -519,7 +1157,29 @@ def lift_from_module(elf_path, base, starts, cap=6000):
     return bodies
 
 
-def read_stub_signatures():
+def read_entries(path, elf):
+    """The extra addresses to lift, as the file the run's stops are written into.
+
+    A function can be reached only by an address in a table of the module's data: it
+    has no export in the import table and no direct call, so nothing lifts it and the
+    call stops the run at an address no body covers. Such an address is learned from
+    the run itself and written into this file, which is how the boot is grown one stop
+    at a time instead of lifting every code pointer a module holds.
+
+    The file is JSON: {"sdk": ["0x347e20", ...], "main": ["0x1234", ...]}. The key of
+    the program itself is its file name without `.elf`.
+    """
+    if not path:
+        return {}, 0
+    data = json.loads(Path(path).read_text(encoding='utf-8'))
+    out = {}
+    for module, addresses in data.items():
+        out[module] = sorted({int(a, 16) if isinstance(a, str) else int(a)
+                              for a in addresses})
+    return out, sum(len(v) for v in out.values())
+
+
+def read_stub_signatures(index=None):
     """The signature of every function the runtime stub defines, by its symbol.
 
     The stub is generated (tools/sdk/gen_stubs.py), so its definitions carry the C
@@ -531,11 +1191,21 @@ def read_stub_signatures():
     if not path.exists():
         return {}
     text = path.read_text(encoding='utf-8', errors='replace')
-    pattern = re.compile(r'^([A-Za-z_][A-Za-z0-9_ \*]*?)\s'
+    pattern = re.compile(r'^([A-Za-z_][A-Za-z0-9_ \*]*?)\s+'
                          r'(_ZN[A-Za-z0-9_]+|nvnBootstrapLoader|nnResultIs\w+)'
-                         r'\s*\(([^)]*)\)\s*$', re.M)
+                         r'\s*\(([^)]*)\)\s*\{([^}]+)\}', re.M)
+    # Pure in-process SDK libraries (no Horizon IPC daemon) should run real lifted
+    # sdk.elf code. Horizon OS IPC services (nn::oe, nn::vi, nn::fs, nn::hid,
+    # nn::audio, nn::account, nn::ro, etc.) are answered by HLE nn_stubs.c.
+    IN_PROCESS_SDK = (
+        '_ZN2nn2os', '_ZN2nn3mem', '_ZN2nn4lmem', '_ZN2nn4util',
+        '_ZN2nn6crypto', '_ZN2nn5image', '_ZN2nn6fontll', '_ZN2nn4diag',
+    )
     out = {}
-    for ret, name, params in pattern.findall(text):
+    for m in pattern.finditer(text):
+        ret, name, params, body = m.group(1), m.group(2), m.group(3), m.group(4)
+        if name.startswith(IN_PROCESS_SDK) and index and name in index:
+            continue
         types = []
         for param in params.split(','):
             bits = param.strip().split()
@@ -986,6 +1656,43 @@ def _bridge(index, name, signature, libc, exporter=None):
     if signature is None and exporter is not None:
         # the function is in another module: its code was lifted at that module's
         # base, so the call is to that address, and the callee returns to us
+        if name.startswith('_ZN2nn4diag6detail9AbortImpl'):
+            return ('static void imp_%d(Ctx *c)\n{\n'
+                    '    printf("  [AbortImpl] expr=%%s func=%%s file=%%s line=%%llu res=%%#x\\n",\n'
+                    '           c->x[0] && c->x[0] < 0x20000000ULL ? (const char *)guest_ptr(c->x[0]) : "",\n'
+                    '           c->x[1] && c->x[1] < 0x20000000ULL ? (const char *)guest_ptr(c->x[1]) : "",\n'
+                    '           c->x[2] && c->x[2] < 0x20000000ULL ? (const char *)guest_ptr(c->x[2]) : "",\n'
+                    '           (unsigned long long)c->x[3],\n'
+                    '           c->x[4] && c->x[4] < 0x20000000ULL ? *(const uint32_t *)guest_ptr(c->x[4]) : 0u);\n'
+                    '    printf("  [AbortImpl regs] x4=%%#llx x5=%%#llx x19=%%#llx x20=%%#llx x21=%%#llx x22=%%#llx\\n",\n'
+                    '           (unsigned long long)c->x[4], (unsigned long long)c->x[5],\n'
+                    '           (unsigned long long)c->x[19], (unsigned long long)c->x[20],\n'
+                    '           (unsigned long long)c->x[21], (unsigned long long)c->x[22]);\n'
+                    '    if (c->x[19] >= 0x10000000ULL && c->x[19] < 0x1f000000ULL) {\n'
+                    '        uint64_t ltop = *(const uint64_t *)guest_ptr(c->x[19] + 0x10);\n'
+                    '        if (ltop >= 0x10000040ULL && ltop < 0x1f000000ULL) {\n'
+                    '            printf("  [Lua?] L->top=%%#llx\\n", (unsigned long long)ltop);\n'
+                    '            for (int _k = 1; _k <= 4; _k++) {\n'
+                    '                uint64_t tv = ltop - (uint64_t)_k * 16;\n'
+                    '                uint64_t val = *(const uint64_t *)guest_ptr(tv);\n'
+                    '                uint32_t tt = *(const uint32_t *)guest_ptr(tv + 8);\n'
+                    '                printf("    top[-%%d]: val=%%#llx tt=%%#x", _k, (unsigned long long)val, tt);\n'
+                    '                if ((tt & 0xf) == 4 && val >= 0x10000000ULL && val < 0x1f000000ULL) {\n'
+                    '                    printf(" str=\\"%%.200s\\"", (const char *)guest_ptr(val + 0x18));\n'
+                    '                }\n'
+                    '                printf("\\n");\n'
+                    '            }\n'
+                    '        }\n'
+                    '    }\n'
+                    '    fflush(stdout);\n'
+                    '    { extern void report_caller(const Ctx *c); report_caller(c); }\n'
+                    '    { uint64_t fp = c->x[29]; printf("  [AbortImpl stack]");\n'
+                    '      for (int _i = 0; _i < 12 && fp >= 0x1f000000ULL && fp < 0x1ff00000ULL; _i++) {\n'
+                    '          uint64_t lr = *(const uint64_t *)guest_ptr(fp + 8);\n'
+                    '          printf(" -> %%#llx", (unsigned long long)lr);\n'
+                    '          fp = *(const uint64_t *)guest_ptr(fp);\n'
+                    '      } printf("\\n"); fflush(stdout); }\n'
+                    '    call_at(c, %#x);\n}' % (index, exporter))
         return ('static void imp_%d(Ctx *c)\n{\n    call_at(c, %#x);\n}'
                 % (index, exporter))
     if signature is None:
@@ -1009,7 +1716,7 @@ def _bridge(index, name, signature, libc, exporter=None):
             integers += 1
     call = '%s(%s)' % (name, ', '.join(args))
     if ret == 'void':
-        body = '    %s;' % call
+        body = '    %s;\n    c->x[0] = 0;' % call
     elif ret == 'float':
         body = '    c->v[0] = fp_to_s(%s);\n    c->vh[0] = 0;' % call
     elif ret == 'double':
@@ -1068,7 +1775,7 @@ def imports_source(imports, signatures, plt0_slot, exporters=None):
     return '\n'.join(lines)
 
 
-def modules_source(extras, main_ranges=None, missing_map=None):
+def modules_source(extras, main_ranges=None, missing_map=None, main_exports=None):
     """The C that puts the images of the other modules where their code expects them.
 
     extras is a list of (module name, base, image blob segments, lifted bodies). The
@@ -1113,7 +1820,24 @@ def modules_source(extras, main_ranges=None, missing_map=None):
                   'void guest_missing_import(const char *name);', '']
         for k, name in enumerate(sorted(missing_map)):
             lines.append('static void missing_%d(Ctx *c)' % k)
-            lines.append('{ (void)c; guest_missing_import("%s"); }' % name)
+            if name == 'nnosGetDefaultUserExceptionStackForApplication':
+                lines.append('{ if (c->x[0]) *(uint64_t *)guest_ptr(c->x[0]) = 0; c->x[0] = 0; }')
+            elif name == 'glslc_GetAllocator':
+                lines.append('{ c->x[0] = 0x1f802000ULL; }')
+            elif name == 'multimedia_GetAllocator':
+                lines.append('{ c->x[0] = 0x1f803000ULL; }')
+            elif name in ('glslc_Alloc', 'multimedia_Alloc') and main_exports and 'malloc' in main_exports:
+                lines.append('{ call_at(c, %#x); }' % main_exports['malloc'])
+            elif name == 'multimedia_AllocAlign' and main_exports and 'malloc' in main_exports:
+                lines.append('{ call_at(c, %#x); }' % main_exports['malloc'])
+            elif name in ('glslc_Free', 'multimedia_Free') and main_exports and 'free' in main_exports:
+                lines.append('{ call_at(c, %#x); }' % main_exports['free'])
+            elif name in ('glslc_Realloc', 'multimedia_Realloc') and main_exports and 'realloc' in main_exports:
+                lines.append('{ call_at(c, %#x); }' % main_exports['realloc'])
+            elif main_exports and name in main_exports:
+                lines.append('{ call_at(c, %#x); }' % main_exports[name])
+            else:
+                lines.append('{ (void)c; guest_missing_import("%s"); }' % name)
         lines.append('')
     files = []
     segments = []
@@ -1377,7 +2101,13 @@ def main():
                     'lifting the module again')
     ap.add_argument('--lift-only', action='store_true',
                     help='write the lifted C and stop, before compiling it')
+    ap.add_argument('--entries', help='JSON of the extra addresses to lift, by module')
+    ap.add_argument('--reuse-images', action='store_true',
+                    help='keep the images in --keep instead of writing them again')
     args = ap.parse_args()
+    extra_entries, entry_count = read_entries(args.entries, Path(args.elf))
+    if entry_count:
+        print('%d extra addresses to lift, from %s' % (entry_count, args.entries))
 
     elf = Path(args.elf)
     entry = entry_point(str(elf), args.limit)
@@ -1393,7 +2123,8 @@ def main():
         c_text, unsupported, tables = lift_module(str(elf), args.limit, entries)
         c_text, added = fill_missing_calls(c_text, str(elf))
     imports = [] if args.no_imports else read_imports(str(elf))
-    signatures = read_stub_signatures() if imports else {}
+    index = module_symbols(elf.parent) if imports else {}
+    signatures = read_stub_signatures(index) if imports else {}
     have = sum(1 for _, n in imports if n in signatures)
     libc = probe_libc({n for _, n in imports if n not in signatures}) \
         if imports else set()
@@ -1404,13 +2135,13 @@ def main():
     exporters = {}
     extras = []
     if imports:
-        index = module_symbols(elf.parent)
         wanted = {}
         for _, name in imports:
             if name in signatures or name in libc:
                 continue
             if name in index and index[name][0] != elf.stem:
-                wanted.setdefault(index[name][0], set()).add(index[name][1])
+                if index[name][2] == 2:  # only lift functions
+                    wanted.setdefault(index[name][0], set()).add(index[name][1])
         # a module can import its own export (a thunk of its own): that function is in
         # the module itself, at its own address
         defined = _defined(c_text)
@@ -1420,14 +2151,16 @@ def main():
             if name in index and index[name][0] == elf.stem:
                 if 'f_%x' % index[name][1] in defined:
                     exporters[name] = index[name][1]
+        module_bases = {}
         for k, module in enumerate(sorted(wanted)):
             path = elf.parent / (module + '.elf')
             base = 0x04000000 + 0x04000000 * k
+            module_bases[module] = base
             blob, segs = load_segments(str(path))
             bodies = lift_from_module(str(path), base, sorted(wanted[module]))
             extras.append((module, base, segs, bodies))
             for _, name in imports:
-                if name in signatures or name in libc:
+                if (name in signatures or name in libc) and (name not in index or index[name][2] != 1):
                     continue
                 if name in index and index[name][0] == module:
                     exporters[name] = base + index[name][1]
@@ -1457,6 +2190,16 @@ def main():
     # bridge for this module's slot, or the lifted function of the module that owns it
     import_map = {name: IMPORT_BASE + i for i, (_, name) in enumerate(imports)}
     import_map.update(exporters)
+
+    # Symbols named by relocations or imports defined in other modules (like math constants,
+    # vtables, typeinfo, float constants) point directly into that module's loaded data.
+    if imports:
+        for name in _relocation_names(str(elf), segments):
+            if name in index:
+                mod, val, st_type = index[name]
+                if mod in module_bases:
+                    if st_type == 1 or name not in import_map:
+                        import_map[name] = module_bases[mod] + val
 
     # A symbol can be named by a relocation without being in the table of imports:
     # the C library's own functions (the personality routine of the C++ exceptions,
@@ -1513,32 +2256,102 @@ def main():
         print('%d functions lifted from code pointers in the data, %d from the gaps '
               'between the described functions, %d more from their calls'
               % (pointed, gapped, more))
+    asked = [at for at in extra_entries.get(elf.stem, ())
+             if 'f_%x' % at not in _defined(c_text)]
+    if asked:
+        d = Path(elf).read_bytes()
+        text_off, text_size = _text_section(d)
+        lifter = Lifter()
+        bodies = [body for body in (_lift_body(d, text_off, text_size, at, lifter)
+                                    for at in asked) if body]
+        if bodies:
+            c_text += '\n\n' + '\n\n'.join(bodies)
+            c_text, more = fill_missing_calls(c_text, str(elf))
+            print('%d functions of %s lifted from the addresses the run stopped at'
+                  % (len(bodies), elf.stem))
     (tmp / 'runtime.h').write_text((HERE / 'runtime.h').read_text(encoding='utf-8'),
                                    encoding='utf-8')
-    (tmp / 'lifted.c').write_text('#include "runtime.h"\n' + c_text + '\n',
-                                  encoding='utf-8')
+    lifted_out = tmp / 'lifted.c'
+    if not (args.reuse and lifted_out.exists() and not pointed and not gapped and not asked):
+        lifted_out.write_text('#include "runtime.h"\n' + c_text.strip('\n') + '\n',
+                              encoding='utf-8')
     (tmp / 'image.bin').write_bytes(image)
     plt0_slot = min(s for s, _ in imports) - 8 if imports and min(s for s, _ in imports) >= 8 else 0
     (tmp / 'imports.c').write_text(
         imports_source(imports, signatures, plt0_slot, exporters) if imports else
         '#include "runtime.h"\nvoid register_imports(void) {}\n',
         encoding='utf-8')
-    (tmp / 'modules.c').write_text(
-        modules_source(extras, function_ranges(c_text, str(elf)), missing_map),
-        encoding='utf-8')
     unresolved = set()
     for module, base, segs, _ in extras:
-        blob, _ = load_segments(str(elf.parent / (module + '.elf')))
-        blob, _ = apply_relocations(str(elf.parent / (module + '.elf')), base, blob,
-                                    segs, read_imports(str(elf.parent / (module + '.elf'))),
+        image_path = tmp / ('image_%s.bin' % module)
+        if args.reuse_images and image_path.exists():
+            continue
+        path = str(elf.parent / (module + '.elf'))
+        blob, _ = load_segments(path)
+        blob, _ = apply_relocations(path, base, blob, segs, read_imports(path),
                                     unresolved, import_map, missing_map)
-        (tmp / ('image_%s.bin' % module)).write_bytes(blob)
+        image_path.write_bytes(blob)
     if unresolved:
         print('the other modules import %d functions that main does not: %s'
               % (len(unresolved), ', '.join(sorted(unresolved)[:5])))
+
+    # an address a table in the module's data names has no export and no call, so the
+    # lift of its exports never reached it: it is lifted here, at its module's base
+    grown = []
+    for module, base, segs, bodies in extras:
+        path = str(elf.parent / (module + '.elf'))
+        asked = [at for at in extra_entries.get(module, ()) if at not in bodies]
+        added = 0
+        if asked:
+            for at, text in lift_from_module(path, base, asked,
+                                             cap=len(asked) + len(bodies) + 1000).items():
+                if at not in bodies:
+                    bodies[at] = text
+                    added += 1
+        if added:
+            print('%s: %d functions lifted from the addresses the run stopped at'
+                  % (module, added))
+        grown.append((module, base, segs, bodies))
+    extras = grown
+
+    main_exports = {name: off for name, info in index.items() if info[0] == elf.stem for off in (info[1],)}
+    (tmp / 'modules.c').write_text(
+        modules_source(extras, function_ranges(c_text, str(elf)), missing_map, main_exports),
+        encoding='utf-8')
+    startup_call = ''
+    if 'nnosInitialize' in index:
+        os_mod, os_off = index['nnosInitialize'][:2]
+        for m_name, m_base, _, _ in extras:
+            if m_name == os_mod:
+                startup_call += ('c.x[0] = 0x80000001ULL; c.x[1] = 0;\n        '
+                                 'call_at(&c, 0x%x);\n        '
+                                 'c.x[0] = 0; c.x[1] = 0;\n        '
+                                 % (m_base + os_off))
+                if '_ZN2nn2os30InitializeVirtualAddressMemoryEv' in index:
+                    vamm_mod, vamm_off = index['_ZN2nn2os30InitializeVirtualAddressMemoryEv'][:2]
+                    if vamm_mod == m_name:
+                        startup_call += ('call_at(&c, 0x%x);\n        '
+                                         'c.x[0] = 0; c.x[1] = 0;\n        '
+                                         % (m_base + vamm_off))
+                break
+    if 'nninitStartup' in index and index['nninitStartup'][0] == elf.stem:
+        startup_at = index['nninitStartup'][1]
+        startup_call += ('extern void f_%x(Ctx *c);\n        f_%x(&c);\n        '
+                         % (startup_at, startup_at))
+
+    main_call = ''
+    if 'nnMain' in index and index['nnMain'][0] == elf.stem:
+        main_at = index['nnMain'][1]
+        main_call = ('\n        printf("calling nnMain (f_%x)\\n"); fflush(stdout);\n'
+                     '        c.x[0] = 0; c.x[1] = 0;\n'
+                     '        extern void f_%x(Ctx *c);\n'
+                     '        f_%x(&c);' % (main_at, main_at, main_at))
+
     (tmp / 'harness.c').write_text(
         HARNESS % {'module': elf.stem, 'entry_fn': 'f_%x' % entry,
-                   'mem_size': '20000000', 'stack': '1ff00000',
+                   'startup_call': startup_call,
+                   'main_call': main_call,
+                   'mem_size': '1400000000ULL', 'stack': '1ff00000',
                    'segments': '\n'.join('    { %#x, %#x, %#x },' % s
                                          for s in segments)},
         encoding='utf-8')
@@ -1569,15 +2382,15 @@ def main():
         sources += [str(p) for p in extra if p.exists()]
         for k in ('runtime', 'runtime/nn', 'runtime/nvn'):
             includes += ['-I', str(root / k)]
-        sdl = Path(r'D:/Games/mentahan/B2recomp-builder-26c45d7/B2recomp/deps/SDL3')
-        vulkan = Path(r'D:/Games/mentahan/B2recomp-builder-26c45d7/B2recomp/deps/'
+        sdl = Path(r'd:/Games/onetwoswitch-recomp/deps/SDL3')
+        vulkan = Path(r'd:/Games/onetwoswitch-recomp/deps/'
                       r'Vulkan-Headers/include')
         if sdl.exists():
             includes += ['-I', str(sdl / 'include')]
             links += ['-L', str(sdl / 'lib' / 'x64'), '-lSDL3']
         if vulkan.exists():
             includes += ['-I', str(vulkan)]
-    p = subprocess.run([CLANG, '-std=c11', '-O1', '-g', '-w', '-include', 'stdbool.h',
+    p = subprocess.run([CLANG, '-std=c11', '-O1', '-w', '-include', 'stdbool.h',
                         '-DVK_USE_PLATFORM_WIN32_KHR', '-DVK_NO_PROTOTYPES',
                         *includes, *sources, '-o', str(exe), *links],
                        capture_output=True, text=True)
@@ -1588,7 +2401,7 @@ def main():
     print('linked the module into %s' % exe.name)
     if args.runtime:
         import shutil
-        lib = Path(r'D:/Games/mentahan/B2recomp-builder-26c45d7/B2recomp/deps/SDL3/lib/x64')
+        lib = Path(r'd:/Games/onetwoswitch-recomp/deps/SDL3/lib/x64')
         if lib.exists():
             for name in os.listdir(lib):
                 if name.lower().endswith('.dll'):

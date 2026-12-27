@@ -55,7 +55,8 @@ def find_tables(elf_path, functions, image):
         pairs = [(start + i * 4, w) for i, w in enumerate(words)]
         for table in finder.find(pairs, start):
             _fill_table(table, image)
-            tables[table.branch] = table
+            if table.entries:
+                tables[table.branch] = table
     return tables
 
 
@@ -81,9 +82,11 @@ def _fill_table(table, image):
         if table.anchor is not None:
             target = table.anchor + value * table.scale
         else:
+            if value == 0:
+                break
             target = value
         # a target outside the module's code means the table ended
-        if image.offset_of(target) is None and not (0 <= target < 0x200000):
+        if image.offset_of(target) is None and not (0 < target < 0x200000):
             break
         entries.append(target)
     table.entries = entries

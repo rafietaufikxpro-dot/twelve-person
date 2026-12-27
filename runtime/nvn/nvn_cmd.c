@@ -8,13 +8,21 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MAX_CMD_BUFFERS 256
-#define MAX_COMMAND_LISTS 4096
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
+#define MAX_CMD_BUFFERS 65536
+#define MAX_COMMAND_LISTS 65536
+#define CMD_HASH_SIZE 131072
+#define CMD_HASH_MASK (CMD_HASH_SIZE - 1)
 
 typedef struct InternalCmdBuf {
     const void *guest_ptr;
     void *device;
     int32_t recording;
+    int32_t used;
 
     uint8_t *data;
     size_t size;
@@ -31,30 +39,99 @@ typedef struct InternalCmdBuf {
 
 static InternalCmdBuf s_cmd_buffers[MAX_CMD_BUFFERS];
 static int32_t s_num_cmd_buffers = 0;
+static int32_t s_free_slots[MAX_CMD_BUFFERS];
+static int32_t s_free_top = 0;
+static int32_t s_cmd_hash[CMD_HASH_SIZE];
 
 static NvnCommandList s_command_lists[MAX_COMMAND_LISTS];
 static int32_t s_num_command_lists = 0;
 static uint64_t s_next_handle = 0x90000001ULL;
 
+#ifdef _WIN32
+static INIT_ONCE s_cmd_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION s_cmd_cs;
+static BOOL CALLBACK cmd_once_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&s_cmd_cs);
+    memset(s_cmd_hash, -1, sizeof(s_cmd_hash));
+    return TRUE;
+}
+static void ensure_cmd_sync(void) {
+    InitOnceExecuteOnce(&s_cmd_once, cmd_once_cb, NULL, NULL);
+}
+#define CMD_LOCK()   do { ensure_cmd_sync(); EnterCriticalSection(&s_cmd_cs); } while (0)
+#define CMD_UNLOCK() do { LeaveCriticalSection(&s_cmd_cs); } while (0)
+#else
+static int s_hash_inited = 0;
+static void ensure_cmd_sync(void) {
+    if (!s_hash_inited) {
+        memset(s_cmd_hash, -1, sizeof(s_cmd_hash));
+        s_hash_inited = 1;
+    }
+}
+#define CMD_LOCK()   ensure_cmd_sync()
+#define CMD_UNLOCK() do {} while (0)
+#endif
+
+static inline uint32_t hash_ptr(const void *ptr) {
+    uint64_t h = ((uint64_t)(uintptr_t)ptr >> 4) * 11400714819323198485ULL;
+    return (uint32_t)(h >> 47) & CMD_HASH_MASK;
+}
+
 void nvn_cmd_init(void) {
+    CMD_LOCK();
+    for (int32_t i = 0; i < s_num_cmd_buffers; i++) {
+        if (s_cmd_buffers[i].data) {
+            free(s_cmd_buffers[i].data);
+            s_cmd_buffers[i].data = NULL;
+        }
+        s_cmd_buffers[i].used = 0;
+        s_cmd_buffers[i].guest_ptr = NULL;
+    }
     s_num_cmd_buffers = 0;
+    s_free_top = 0;
+    memset(s_cmd_hash, -1, sizeof(s_cmd_hash));
     s_num_command_lists = 0;
     s_next_handle = 0x90000001ULL;
+    CMD_UNLOCK();
 }
 
 static InternalCmdBuf *find_cmd(const void *ptr, int32_t create) {
     if (!ptr) return NULL;
-    for (int32_t i = 0; i < s_num_cmd_buffers; i++) {
-        if (s_cmd_buffers[i].guest_ptr == ptr) {
-            return &s_cmd_buffers[i];
+    CMD_LOCK();
+    uint32_t idx = hash_ptr(ptr);
+    int32_t tomb = -1;
+    uint32_t pos = idx;
+    for (uint32_t probe = 0; probe < CMD_HASH_SIZE; probe++) {
+        uint32_t p = (idx + probe) & CMD_HASH_MASK;
+        int32_t slot = s_cmd_hash[p];
+        if (slot == -1) {
+            pos = p;
+            break;
+        }
+        if (slot == -2) {
+            if (tomb < 0) tomb = (int32_t)p;
+            continue;
+        }
+        if (s_cmd_buffers[slot].used && s_cmd_buffers[slot].guest_ptr == ptr) {
+            InternalCmdBuf *res = &s_cmd_buffers[slot];
+            CMD_UNLOCK();
+            return res;
         }
     }
-    if (!create || s_num_cmd_buffers >= MAX_CMD_BUFFERS) {
+    if (!create || (s_free_top == 0 && s_num_cmd_buffers >= MAX_CMD_BUFFERS)) {
+        static int s_warn = 0;
+        if (create && !s_warn) { s_warn = 1; fprintf(stderr, "nvn_cmd: MAX_CMD_BUFFERS (%d) FULL!\n", MAX_CMD_BUFFERS); }
+        CMD_UNLOCK();
         return NULL;
     }
-    InternalCmdBuf *cb = &s_cmd_buffers[s_num_cmd_buffers++];
+    int32_t new_slot = (s_free_top > 0) ? s_free_slots[--s_free_top] : s_num_cmd_buffers++;
+    InternalCmdBuf *cb = &s_cmd_buffers[new_slot];
     memset(cb, 0, sizeof(*cb));
     cb->guest_ptr = ptr;
+    cb->used = 1;
+    s_cmd_hash[(tomb >= 0) ? (uint32_t)tomb : pos] = new_slot;
+    CMD_UNLOCK();
     return cb;
 }
 
@@ -99,16 +176,29 @@ int32_t nvn_cmd_initialize(void *cmd, void *device) {
 }
 
 void nvn_cmd_finalize(void *cmd) {
-    for (int32_t i = 0; i < s_num_cmd_buffers; i++) {
-        if (s_cmd_buffers[i].guest_ptr == cmd) {
-            if (s_cmd_buffers[i].data) {
-                free(s_cmd_buffers[i].data);
-                s_cmd_buffers[i].data = NULL;
+    if (!cmd) return;
+    CMD_LOCK();
+    uint32_t idx = hash_ptr(cmd);
+    for (uint32_t probe = 0; probe < CMD_HASH_SIZE; probe++) {
+        uint32_t p = (idx + probe) & CMD_HASH_MASK;
+        int32_t slot = s_cmd_hash[p];
+        if (slot == -1) break;
+        if (slot >= 0 && s_cmd_buffers[slot].used && s_cmd_buffers[slot].guest_ptr == cmd) {
+            if (s_cmd_buffers[slot].data) {
+                free(s_cmd_buffers[slot].data);
+                s_cmd_buffers[slot].data = NULL;
             }
-            s_cmd_buffers[i] = s_cmd_buffers[--s_num_cmd_buffers];
-            return;
+            s_cmd_buffers[slot].used = 0;
+            s_cmd_buffers[slot].guest_ptr = NULL;
+            s_cmd_buffers[slot].recording = 0;
+            if (s_free_top < MAX_CMD_BUFFERS) {
+                s_free_slots[s_free_top++] = slot;
+            }
+            s_cmd_hash[p] = -2;
+            break;
         }
     }
+    CMD_UNLOCK();
 }
 
 void nvn_cmd_add_command_memory(void *cmd, const void *pool, ptrdiff_t offset, size_t size) {
@@ -180,12 +270,15 @@ uint64_t nvn_cmd_end_recording(void *cmd) {
     cb->recording = 0;
     cb->ctrl_mem_used += 32;
 
-    if (s_num_command_lists >= MAX_COMMAND_LISTS) {
-        return 0;
-    }
-
+    /* M15/M30: Thread-safe 64K ring buffer of command lists */
+    CMD_LOCK();
     uint64_t h = s_next_handle++;
-    NvnCommandList *cl = &s_command_lists[s_num_command_lists++];
+    uint32_t slot = (uint32_t)((h - 0x90000001ULL) & (MAX_COMMAND_LISTS - 1));
+    NvnCommandList *cl = &s_command_lists[slot];
+    if (cl->data) {
+        free(cl->data);
+        cl->data = NULL;
+    }
     cl->handle = h;
     cl->size = cb->size;
     cl->num_commands = cb->num_commands;
@@ -198,6 +291,7 @@ uint64_t nvn_cmd_end_recording(void *cmd) {
     } else {
         cl->data = NULL;
     }
+    CMD_UNLOCK();
 
     cb->size = 0;
     cb->num_commands = 0;
@@ -359,9 +453,13 @@ void nvn_cmd_set_render_targets(void *cmd, int32_t num_colors, const void *const
     InternalCmdBuf *cb = find_cmd(cmd, 0);
     NvnCmdRenderTargets *p = (NvnCmdRenderTargets *)cmd_append(cb, NVN_OP_SET_RENDER_TARGETS, sizeof(*p));
     if (p) {
+        extern uint8_t *g_guest_base;
         p->num_colors = num_colors;
         for (int32_t i = 0; i < 8; i++) {
-            p->color_targets[i] = (i < num_colors && colors) ? (uintptr_t)colors[i] : 0;
+            uint64_t raw = (i < num_colors && colors) ? (uint64_t)(uintptr_t)colors[i] : 0;
+            if (raw && raw < 0x1400000000ULL && g_guest_base)
+                raw = (uint64_t)(uintptr_t)(g_guest_base + raw);
+            p->color_targets[i] = raw;
         }
         p->depth_target = depth ? (uintptr_t)depth : 0;
     }
@@ -392,7 +490,11 @@ void nvn_cmd_bind_program(void *cmd, const void *prog, uint32_t stages) {
 void nvn_cmd_bind_blend_state(void *cmd, const void *state) {
     InternalCmdBuf *cb = find_cmd(cmd, 0);
     NvnCmdScalarUint64 *p = (NvnCmdScalarUint64 *)cmd_append(cb, NVN_OP_BIND_BLEND_STATE, sizeof(*p));
-    if (p) p->value = (uintptr_t)state;
+    if (p) {
+        uint64_t packed = 0;
+        if (state) memcpy(&packed, state, 8);
+        p->value = packed;
+    }
 }
 
 void nvn_cmd_bind_channel_mask_state(void *cmd, const void *state) {
@@ -404,7 +506,11 @@ void nvn_cmd_bind_channel_mask_state(void *cmd, const void *state) {
 void nvn_cmd_bind_color_state(void *cmd, const void *state) {
     InternalCmdBuf *cb = find_cmd(cmd, 0);
     NvnCmdScalarUint64 *p = (NvnCmdScalarUint64 *)cmd_append(cb, NVN_OP_BIND_COLOR_STATE, sizeof(*p));
-    if (p) p->value = (uintptr_t)state;
+    if (p) {
+        uint32_t packed = 0;
+        if (state) memcpy(&packed, state, 4);
+        p->value = (uint64_t)packed;
+    }
 }
 
 void nvn_cmd_bind_depth_stencil_state(void *cmd, const void *state) {
@@ -428,11 +534,11 @@ void nvn_cmd_bind_polygon_state(void *cmd, const void *state) {
 void nvn_cmd_bind_vertex_attrib_state(void *cmd, int32_t count, const void *attribs) {
     InternalCmdBuf *cb = find_cmd(cmd, 0);
     if (!attribs || count <= 0) return;
-    uint16_t bytes = (uint16_t)(sizeof(int32_t) + count * 8);
+    uint16_t bytes = (uint16_t)(sizeof(int32_t) + count * 4);
     uint8_t *p = (uint8_t *)cmd_append(cb, NVN_OP_BIND_VERTEX_ATTRIB_STATE, bytes);
     if (p) {
         memcpy(p, &count, sizeof(count));
-        memcpy(p + 4, attribs, count * 8);
+        memcpy(p + 4, attribs, count * 4);
     }
 }
 
@@ -609,16 +715,17 @@ void nvn_cmd_clear_depth_stencil(void *cmd, float depth, uint32_t depth_mask, in
     }
 }
 
-void nvn_cmd_clear_buffer(void *cmd, uint64_t buffer, uint64_t offset, uint64_t size, uint32_t value) {
+void nvn_cmd_clear_buffer(void *cmd, uint64_t buffer, uint64_t size, uint32_t value) {
     InternalCmdBuf *cb = find_cmd(cmd, 0);
-    uint64_t payload[4] = { buffer, offset, size, (uint64_t)value };
+    uint64_t payload[4] = { buffer, 0, size, (uint64_t)value };
     void *p = cmd_append(cb, NVN_OP_CLEAR_BUFFER, sizeof(payload));
     if (p) memcpy(p, payload, sizeof(payload));
 }
 
-void nvn_cmd_copy_buffer_to_buffer(void *cmd, uint64_t src, uint64_t dst, uint64_t src_off, uint64_t dst_off, uint64_t size) {
+void nvn_cmd_copy_buffer_to_buffer(void *cmd, uint64_t src, uint64_t dst, uint64_t size, uint32_t flags) {
+    (void)flags;
     InternalCmdBuf *cb = find_cmd(cmd, 0);
-    uint64_t payload[5] = { src, dst, src_off, dst_off, size };
+    uint64_t payload[5] = { src, dst, 0, 0, size };
     void *p = cmd_append(cb, NVN_OP_COPY_BUFFER_TO_BUFFER, sizeof(payload));
     if (p) memcpy(p, payload, sizeof(payload));
 }
@@ -639,26 +746,31 @@ void nvn_cmd_copy_texture_to_buffer(void *cmd, uint64_t src, uint64_t dst, const
     if (p) memcpy(p, payload, sizeof(payload));
 }
 
-void nvn_cmd_copy_texture_to_texture(void *cmd, uint64_t src, uint64_t dst, const void *src_region, const void *dst_region) {
+void nvn_cmd_copy_texture_to_texture(void *cmd, uint64_t src, uint64_t src_view, const void *src_region, uint64_t dst, uint64_t dst_view, const void *dst_region, int32_t flags) {
+    (void)src_view;
     (void)src_region;
+    (void)dst_view;
     (void)dst_region;
+    (void)flags;
     InternalCmdBuf *cb = find_cmd(cmd, 0);
     uint64_t payload[2] = { src, dst };
     void *p = cmd_append(cb, NVN_OP_COPY_TEXTURE_TO_TEXTURE, sizeof(payload));
     if (p) memcpy(p, payload, sizeof(payload));
 }
 
-void nvn_cmd_update_uniform_buffer(void *cmd, uint64_t buffer, uint64_t offset, size_t size, const void *data) {
+void nvn_cmd_update_uniform_buffer(void *cmd, uint64_t buffer, uint64_t buffer_size, int64_t update_offset, uint64_t update_size, const void *data) {
+    (void)buffer_size;
     InternalCmdBuf *cb = find_cmd(cmd, 0);
-    if (!data || size == 0) return;
-    uint16_t bytes = (uint16_t)(sizeof(uint64_t) * 2 + sizeof(uint32_t) + size);
+    if (!data || update_size == 0 || update_size > 65536 || update_offset < 0) return;
+    uint16_t bytes = (uint16_t)(sizeof(uint64_t) * 2 + sizeof(uint32_t) + update_size);
     uint8_t *p = (uint8_t *)cmd_append(cb, NVN_OP_UPDATE_UNIFORM_BUFFER, bytes);
     if (p) {
+        uint64_t off = (uint64_t)update_offset;
         memcpy(p, &buffer, 8);
-        memcpy(p + 8, &offset, 8);
-        uint32_t sz = (uint32_t)size;
+        memcpy(p + 8, &off, 8);
+        uint32_t sz = (uint32_t)update_size;
         memcpy(p + 16, &sz, 4);
-        memcpy(p + 20, data, size);
+        memcpy(p + 20, data, (size_t)update_size);
     }
 }
 
@@ -770,10 +882,10 @@ void nvn_cmd_copy_commands(void *cmd, int32_t count, const uint64_t *handles) {
 }
 
 const NvnCommandList *nvn_cmd_get_list(uint64_t handle) {
-    for (int32_t i = 0; i < s_num_command_lists; i++) {
-        if (s_command_lists[i].handle == handle) {
-            return &s_command_lists[i];
-        }
-    }
-    return NULL;
+    if (handle < 0x90000001ULL) return NULL;
+    CMD_LOCK();
+    uint32_t slot = (uint32_t)((handle - 0x90000001ULL) & (MAX_COMMAND_LISTS - 1));
+    const NvnCommandList *res = (s_command_lists[slot].handle == handle) ? &s_command_lists[slot] : NULL;
+    CMD_UNLOCK();
+    return res;
 }

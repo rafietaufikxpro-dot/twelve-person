@@ -42,13 +42,14 @@ enum {
     NNAUDIO_FORMAT_ADPCM = 6,
 };
 
-/* nn::audio::VoiceType::PlayState */
+/* nn::audio::VoiceType::PlayState (Nintendo Switch SDK values) */
 enum {
-    NNAUDIO_VOICE_INVALID = 0,
-    NNAUDIO_VOICE_PAUSED = 1,
-    NNAUDIO_VOICE_PLAYING = 2,
-    NNAUDIO_VOICE_DROPPED = 3,
-    NNAUDIO_VOICE_FINISHED = 4,
+    NNAUDIO_VOICE_PLAYING  = 0, /* PlayState_Play */
+    NNAUDIO_VOICE_STOPPED  = 1, /* PlayState_Stop */
+    NNAUDIO_VOICE_PAUSED   = 2, /* PlayState_Pause */
+    NNAUDIO_VOICE_FINISHED = 1, /* Treat finished as stopped */
+    NNAUDIO_VOICE_DROPPED  = 3,
+    NNAUDIO_VOICE_INVALID  = -1,
 };
 
 /* The runtime is started and stopped. */
@@ -104,6 +105,7 @@ int  nnaudio_start_renderer(uint64_t handle);
 int  nnaudio_stop_renderer(uint64_t handle);
 int  nnaudio_execute_rendering(uint64_t handle);
 int  nnaudio_request_update(uint64_t handle, const void *config);
+int  nnaudio_wait_renderer_event(int64_t timeout_ns);
 int64_t nnaudio_elapsed_frames(const void *config);
 
 void nnaudio_initialize_renderer_config(void *config, const void *parameter,
@@ -118,13 +120,12 @@ int  nnaudio_is_memory_pool_attached(const void *pool);
 int  nnaudio_request_attach_memory_pool(void *pool);
 int  nnaudio_request_detach_memory_pool(void *pool);
 
-/* A voice slot: sampleRate, format, channelCount and the work buffer the console
-   needs for the voice. */
-int  nnaudio_acquire_voice_slot(void *config, void *voice, int node_id, int sample_rate,
-                                int format, int channel_count, const void *work,
-                                size_t work_size);
+/* A voice slot: sampleRate, channelCount, format, priority and ADPCM work buffer. */
+int  nnaudio_acquire_voice_slot(void *config, void *voice, int sample_rate,
+                                int channel_count, int format, int priority,
+                                const void *work, size_t work_size);
 int  nnaudio_release_voice_slot(void *config, void *voice);
-void nnaudio_append_wave_buffer(void *voice, const void *wave_buffer);
+int  nnaudio_append_wave_buffer(void *voice, const void *wave_buffer);
 void *nnaudio_get_released_wave_buffer(void *voice);
 int  nnaudio_get_voice_play_state(const void *voice);
 void nnaudio_set_voice_play_state(void *voice, int state);

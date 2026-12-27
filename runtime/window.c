@@ -6,6 +6,7 @@
 #include "window.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <SDL3/SDL.h>
@@ -109,8 +110,15 @@ void window_poll_events(void)
 
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
-        if (event.type == SDL_EVENT_QUIT) {
+        if (event.type == SDL_EVENT_QUIT ||
+            event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED ||
+            (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE && getenv("CAPTURE_FRAME") == NULL)) {
             g_open = 0;
+            fprintf(stderr, "window: close requested, exiting.\n");
+            fflush(stderr);
+            extern void nn_movie_stop(void);
+            nn_movie_stop();
+            _exit(0);
         } else if (event.type == SDL_EVENT_WINDOW_RESIZED) {
             g_width = event.window.data1;
             g_height = event.window.data2;

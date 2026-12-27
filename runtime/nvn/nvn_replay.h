@@ -46,6 +46,7 @@ void nvn_replay_shutdown(void);
 
 /* Whether the replay subsystem is ready. */
 int  nvn_replay_ready(void);
+void nvn_replay_set_uititle_active(int active);
 
 #ifdef __cplusplus
 }

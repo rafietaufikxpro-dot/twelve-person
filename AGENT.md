@@ -562,10 +562,13 @@ yang perlu memeriksa null adalah pemanggilnya.
 
 #### Heap guest
 
-Heap game sekarang diambil dari memori guest sendiri (`HEAP_BASE 0x30000000`,
-128 MB), jadi blok yang diberikan ke guest adalah alamat yang bisa langsung
-dipakai. `nn_stub_free` membiarkan blok heap itu apa adanya (SDK-nya juga tidak
-membebaskan satu per satu).
+Heap game sekarang diambil dari memori guest sendiri, jadi blok yang diberikan ke
+guest adalah alamat yang bisa langsung dipakai. `nn_stub_free` membiarkan blok heap
+itu apa adanya (SDK-nya juga tidak membebaskan satu per satu).
+
+> **Diperbarui 2026-11-19:** `HEAP_BASE` dipindah ke `0x10000000` (240 MB) karena
+> `0x30000000` berada di luar mapping guest (`0..0x20000000`); lihat bagian
+> "Perbaikan 2026-11-19: lebar register, bridge libc, dan heap SDK".
 
 #### Simbol yang belum ter-resolve
 
@@ -635,6 +638,212 @@ fungsi yang melaporkan dan melanjutkan).
     build/run_main7`), kompilasi `lifted.c` jadi `lifted.o` ±9 menit (232 MB C, `-O1`),
     lalu link dengan `lifted.o` + `harness.c`/`imports.c`/`modules.c` + `dispatch.c`/
     `memory.c` + sumber runtime (±1 menit).
+
+## Perbaikan 2026-11-19: lebar register, bridge libc, dan heap SDK
+
+Tiga bug yang membuat `main` berhenti di alamat sampah (`pc=0`, `0x4a900032`).
+
+### 1. Lebar register x29/x30/sp (`tools/lifter/decode_cs.py`)
+
+Capstone menamai X29 `fp`, X30 `lr`, dan SP `sp`, jadi pemeriksaan
+`reg_name().startswith('x')` salah untuk ketiganya. Akibatnya
+`stp x29, x30, [sp, #-16]!` dan `ldp x29, x30, [sp], #16` di-lift sebagai pasangan
+32-bit: frame pointer dan return address hanya ditulis 4 byte, dan SP bergerak
+8 byte alih-alih 16. Setiap fungsi yang memakai prolog/epilog standar merusak
+stack, dan `ret` melompat ke alamat sampah.
+
+Sekarang lebar diambil dari id register Capstone (`_reg_width`), bukan dari nama.
+Tes decoder ditambah untuk prolog/epilog x29/x30/sp dan pasangan w-register:
+`run_tests.py` -> decoder 61 kasus, lifter 100 kasus, 0 gagal.
+
+### 2. Bridge libc meneruskan alamat guest ke libc host (`tools/lifter/run_module.py`)
+
+Memori guest berada di offset `g_guest_base` (mis. `0x21900000000`), jadi
+`c->x[i]` bukan pointer host yang sah. Bridge lama meneruskan `c->x[0..7]` apa
+adanya, sehingga `memcpy`/`strlen`/`snprintf` membaca alamat yang salah
+(`x0=0x148` adalah contohnya).
+
+Sekarang tiap fungsi punya tabel jenis argumen dan hasil (`LIBC_SPECS`):
+`p` pointer guest, `i` integer, `f`/`d` float/double, dengan penghitung register
+gp dan fp terpisah (AAPCS64 menomori keduanya sendiri-sendiri). Hasil pointer
+diterjemahkan balik lewat `guest_addr`. Fungsi yang butuh lebih dari terjemahan
+punya badan sendiri (`LIBC_SPECIALS`): keluarga printf/scanf, `qsort` (comparator
+guest lewat thunk), `getenv`/`strerror`/`strdup`/`gmtime` (salinan ke memori
+guest), `strtok`/`strtok_r` (NULL harus tetap NULL), `strtol`/`strtod` (endptr),
+`frexp`, `modf`/`modff`, `at_quick_exit`.
+
+`tools/lifter/guestlibc.c` baru berisi pembaca argumen guest (langsung dan
+va_list AAPCS64), `guest_format`, `guest_scan`, dan arena salinan string di
+`0x0e000000` (di atas modul, di bawah heap). Tesnya `test_guestlibc.py`
+(termasuk va_list dan `%p`); `run_tests.py` -> 6 tes, 0 gagal.
+
+### 3. Heap SDK di luar jangkauan memori guest (`runtime/nn/`)
+
+- `HEAP_BASE` tadinya `0x30000000`, padahal mapping guest hanya
+  `0..0x20000000`; `nn_stub_allocate_block` lalu `memset` ke alamat yang tidak
+  ada. Sekarang `HEAP_BASE 0x10000000`, `HEAP_SIZE 0x0f000000` (240 MB): di atas
+  modul (`~0xd746000`) dan string libc (`0xe000000`), di bawah stack
+  (`0x1ff00000`).
+- `nn::os::AllocateMemoryBlock(uintptr_t *out, size_t)` salah dimodelkan:
+  stub lama mengembalikan alamat sebagai `void*` dan tidak menulis `*out`.
+  Sekarang `nn_stub_allocate_memory_block` menulis lewat pointer guest dan
+  mengembalikan `nn::Result`.
+- `nn::os::QueryMemoryInfo` dan `SetMemoryHeapSize` tadinya tidak menulis apa pun.
+  Game menghitung `heap = (totalAvailable - totalUsed) & ~(2 MB - 1)`, jadi struct
+  kosong berarti ukuran heap sampah. Sekarang `nn_stub_query_memory_info` mengisi
+  struct (tersedia 256 MB, terpakai 20 MB) dan `nn_stub_set_heap_size` mencatat
+  ukuran yang diminta.
+- `runtime/nn/nn_stub.h` memberi `g_guest_base` definisi weak, supaya tes SDK/NVN
+  yang menautkan `nn_stubs_impl.c` tanpa `tools/lifter/memory.c` tetap bisa di-link;
+  definisi asli di `memory.c` yang menang. `test_stub`, `test_nnfs`, `test_nnhid`,
+  `test_nnaudio` kembali lulus.
+
+### Catatan build
+
+`-g` pada `lifted.c` 267 MB membuat kompilasi > 50 menit, jadi build memakai
+`-O1` tanpa debug info. Kompilasi dipisah: `lifted.c -> lifted.o` dulu, lalu link
+dengan `harness.c`/`imports.c`/`modules.c` + `dispatch.c`/`memory.c`/`guestlibc.c`
++ sumber runtime.
+
+### Status build ulang (2026-11-19)
+
+`build/run_main13`: lift selesai 12:36 (`lifted.c` 267 MB, 1023 import, 91 nama
+libc dijawab host C library). Kompilasi `lifted.o` dipisah dari link supaya
+kegagalan link tidak mengulang kompilasi 10-15 menit.
+
+Titik berhenti baru: **menyusul** (build masih berjalan saat catatan ini ditulis).
+
+## Perbaikan 2026-11-21 s/d 23: `nninitStartup`, `read_stub_signatures`, `svcGetInfo`, dan bug atomic `stlxr`
+
+Melanjutkan eksekusi `build/run_main13` dari entry point `f_30`:
+
+### 1. Crash alokator awal (`x0=0xfda9a400f77ef0` di `LockMutex`)
+- **Gejala:** `StandardAllocator::Allocate` crash karena objek alokator di BSS (`0x1334a90`) belum diinisialisasi.
+- **Root cause 1:** `nninitStartup` (`0x7ac810` di `main.elf`) wajib dipanggil sebelum entry point utama `f_30` untuk menginisialisasi heap, TLS slot, dan `StandardAllocator` (menyimpan pointer di `*(0x1248310)` dan `*(0x1255ec0)`). Template `HARNESS` di `tools/lifter/run_module.py` kini mendeteksi `nninitStartup` dan memanggilnya otomatis sebelum `f_30`.
+- **Root cause 2:** `read_stub_signatures(index)` di `tools/lifter/run_module.py` memasukkan simbol yang sebenarnya punya definisi nyata di `sdk.elf` ke dalam daftar stub, sehingga fungsi-fungsi tersebut tidak di-lift dari `sdk.elf` dan slot GOT (`0x1246358`) menunjuk ke stub kosong alih-alih `0x42f9974` (`sdk + 0x2f9974`). Sekarang `read_stub_signatures(index)` memfilter keluar simbol yang diekspor modul di `index`, dan `image.bin` di-regenerate agar GOT sinkron.
+
+### 2. Handler SVC Horizon OS (`guest_svc` di `tools/lifter/run_module.py`)
+- Saat melewati `nninitStartup` -> `f_434dff4` -> `f_439fb6c`, eksekusi berhenti di **`stopped: system call #41`** (`0x29` = `svcGetInfo`).
+- Wrapper `f_439fb6c` menyimpan `out_ptr` (`x0`) di stack, memanggil `svc 0x29`, lalu menyimpan `x1` ke `*out_ptr` dan mengembalikan `x0` sebagai `Result`.
+- Ditambahkan handler `svcGetInfo` (`0x29`) di `HARNESS` (`TotalMemorySize` = 1 GB, `UsedMemorySize` = 256 MB, `SystemResourceSizeUsed` = 256 MB, `SystemResourceSizeTotal` = 1 GB, `CoreMask`, `PriorityMask`, region heap/alias), serta handler untuk SVC umum lainnya:
+  - `0x01` (`svcSetHeapSize`), `0x06` (`svcQueryMemory`), `0x08` (`svcCreateThread`), `0x09` (`svcStartThread`), `0x0B` (`svcSleepThread`), `0x10` (`svcGetCurrentProcessorNumber`), `0x16` (`svcCloseHandle`), `0x18` (`svcWaitSynchronization`), `0x1A`/`0x1B` (`svcArbitrateLock`/`Unlock`), `0x1C`/`0x1D` (`svcWaitProcessWideKeyAtomic`/`Signal`), `0x1E` (`svcGetSystemTick`), `0x1F` (`svcConnectToNamedPort`), `0x25` (`svcGetThreadId`), `0x26` (`svcBreak` dengan dump payload), `0x27` (`svcOutputDebugString`), `0x34`/`0x35` (`svcWaitForAddress`/`SignalToAddress`).
+- Setelah `svcGetInfo` ditangani, `grow.py` berhasil berjalan 15 round berturut-turut dan mengangkat **29 fungsi `sdk.elf`** ke `build/boot_entries.json`:
+  `0x34c8b0`, `0x347e20`, `0x565580`, `0x3516ac`, `0x34c900`, `0x34c8d0`, `0x4f9ac8`, `0x4f9ae8`, `0x347ee0`, `0x351790`, `0x2f81fc`, `0x2efbf0`, `0x566288`, `0x34dff4`, `0x2f7f34`, `0x144f70`, `0x146890`, `0x34832c`, `0x351810`, `0x1468b0`, `0x146230`, `0x146b20`, `0x35169c`, `0x3510b0`, `0x3519f0`, `0x351e3c`, `0x146920`, `0x146bf0`, `0x146870`.
+
+### 3. Analisis & Perbaikan Bug Kritis Atomic `stlxr` / `stxr` (Penyebab `svcBreak`)
+- **Gejala:** Pada round ke-16, eksekusi berhenti di `svcBreak reason=0 info_ptr=0x1fefff08 size=0x4` (`0x4146870`), dipanggil dari `0x4351e3c` (`nn::os::UnlockMutex`).
+- **Akar masalah:** Di `tools/lifter/decode_cs.py` baris 429:
+  ```python
+  if mnemonic.startswith('stx') and len(ops) > 2:
+  ```
+  Instruksi store-release exclusive `stlxr w10, w20, [x19]` diawali dengan `'stl'`, bukan `'stx'`, sehingga tidak masuk ke cabang tersebut. Akibatnya:
+  1. `ins.rd` diisi `ops[0]` (register status `w10` yang bernilai `0`) alih-alih `ops[1]` (register nilai `w20` yang berisi thread lock word).
+  2. `ins.rm` (register status) tidak di-set sehingga status eksklusif tidak di-nol-kan.
+  3. Untuk `stxr w10, x20, [x19]` (64-bit), `ins.width` diambil dari `ops[0]` (`w10`, 32-bit) sehingga hanya menyimpan 32 bit.
+  Saat `LockMutex` dijalankan, mutex tidak pernah menyimpan ID thread pemilik; saat `UnlockMutex` (`0x4351e3c`) memverifikasi kepemilikan mutex, pemeriksaan gagal dan memanggil abort `f_4146870` -> `svcBreak`.
+- **Perbaikan (`tools/lifter/decode_cs.py`):**
+  - Mencocokkan `mnemonic.startswith('stx') or mnemonic.startswith('stlx')`.
+  - Mengambil `ins.width = _reg_width(ops[1].reg)` dan memperbarui `ins.mem_width` untuk store eksklusif 32/64-bit.
+- **Penutupan instruksi sistem & hint (`tools/lifter/lift.py`, `decode_cs.py`, `memory.c`, `runtime.h`):**
+  - Menangani barriers & hints (`prfm`, `prfum`, `dmb`, `dsb`, `isb`, `sev`, `sevl`, `wfe`, `wfi`, `yield`, `clrex`, `hint`, `bti`, `csdb`, `esb`, `psb`) sebagai no-op.
+  - Menangani `mrs`/`msr` untuk `cntpct_el0`, `cntvct_el0`, `cntfrq_el0` (counter 19,2 MHz Switch lewat `guest_tick()` di `memory.c`), `fpcr`, dan `fpsr`.
+  - Verifikasi: `test_lift.py` **113 kasus, 0 gagal**; `test_decode_cs.py` **61 kasus, 0 gagal**.
+
+### 4. Bug Kritis ke-2 Penyebab `svcBreak`: `lift_flags` Membandingkan Hasil `subs`/`adds` dengan Dirinya Sendiri (`flags_set_64(val, val)`)
+- **Gejala:** Setelah `stlxr` diperbaiki, eksekusi masih berhenti di `svcBreak` melalui rantai:
+  `0x42f9814 (StandardAllocator::Initialize) -> 0x42f7f34 -> 0x4145170 (nn::diag::detail::AbortImpl) -> 0x4144f70 -> ... -> 0x4351e3c -> 0x4146870 (svcBreak)`.
+- **Akar masalah:** Di `f_42f7f34` (baris 152645 `modules.c`) dan `f_42f9814` (baris 152953), SDK menghitung ukuran heap ter-align dengan `subs x22, x8, x20` lalu memeriksa `b.ls` (branch if unsigned lower or same: `C == 0 || Z == 1`).
+  Di `tools/lifter/lift.py`, fungsi `lift_flags` (untuk `subs`, `adds`, `ands`, `cmn`), `lift_ccmp`, dan `lift_neg` (`negs`) memanggil:
+  ```c
+  c->nzcv = flags_set_64((uint64_t)(c->x[8] - c->x[20]), (uint64_t)(c->x[8] - c->x[20]));
+  ```
+  Karena `flags_set_64(a, b)` menghitung `r = a - b`, memanggil `flags_set_64(val, val)` menghasilkan `r = val - val = 0`, sehingga **`FLAG_Z` selalu bernilai `1`** untuk setiap instruksi `subs`/`adds`/`ands`/`ccmp`/`negs`! Selain itu, `rd` ditulis sebelum `c->nzcv` dihitung sehingga terjadi aliasing bila `rd == rn` atau `rd == rm` (`subs x1, x9, x1`).
+  Akibatnya, `b.ls` di `f_42f7f34` selalu melompat ke cabang gagal (error `0x16`), dan `StandardAllocator::Initialize` langsung memanggil `AbortImpl` (`0x4145170`)!
+- **Perbaikan (`tools/lifter/lift.py` & `runtime.h`):**
+  1. Menambahkan `flags_add_32` dan `flags_add_64` di `runtime.h` untuk `adds`, `cmn`, `ccmn`.
+  2. Di `lift_flags`, menghitung `c->nzcv` **sebelum** menulis `rd` (mencegah register aliasing):
+     - `subs`: `flags_set_32/64(lhs, rhs)`
+     - `adds`/`cmn`: `flags_add_32/64(lhs, rhs)`
+     - `ands`/`tst`: `flags_test_32/64(value)`
+  3. Memperbaiki `lift_ccmp` dan `lift_neg` (`negs` memakai `flags_set_32/64(0, src)`).
+- **Penutupan 100% Instruksi Non-SIMD (`decode_cs.py`, `lift.py`, `runtime.h`):**
+  - Menambahkan `extr`, `adc`/`adcs`/`sbc`/`sbcs`/`ngc`/`ngcs`, `ldxp`/`ldaxp`/`stxp`/`stlxp`, `mrs ctr_el0` (`0x8444c004ULL`), serta `dc`/`ic`.
+  - Verifikasi `coverage.py`: `subsdk0.elf` (**1.413.074 instruksi, 100,0%, 0 missing**) dan `subsdk1.elf` (**718.302 instruksi, 100,0%, 0 missing**).
+- **Penambahan ~180 Body NVN di `runtime/nvn/nvn.c`:**
+  - Menambahkan `nvnBootstrapLoader`, `nvnDeviceGetProcAddress`, `nvnDeviceGetInteger`, state objects (`BlendState`, `ColorState`, `ChannelMaskState`, `DepthStencilState`, `MultisampleState`, `PolygonState`, `VertexAttribState`, `VertexStreamState`, `TextureView`), queue queries, dan resource helpers (`test_nvn.py` -> **0 failures**).
+
+### 5. Bug Kritis ke-3 Penyebab `svcBreak`: `lift_move_wide` Mengabaikan `ins.shift` pada `movz`/`movn` & Nilai `svcGetInfo(0x10)`
+- **Gejala:** Setelah `lift_flags` diperbaiki, `StandardAllocator::Initialize` (`f_42f9814` -> `f_42f7f34`) masih gagal di baris pertama `f_42f7f34` (`size & 0xfff != 0` -> return `0x16` `EINVAL` -> `AbortImpl` -> `svcBreak`).
+- **Akar masalah:**
+  1. Di `tools/lifter/lift.py`, fungsi `lift_move_wide` memakai `ins.shift` (`((word >> 21) & 3) * 16`) untuk `movk`, tetapi **mengabaikan `ins.shift` untuk `movz` dan `movn`**!
+     Akibatnya:
+     - Di `f_7ad048` (`nninitStartup`), `mov x1, #0xf00000000` (`movz x1, #0xf, lsl #32`) ter-lift sebagai `c->x[1] = 0xf` (15 byte!), yang tidak 4KB-aligned (`0xf & 0xfff != 0`) sehingga ditolak `f_42f7f34` dengan `EINVAL` (`0x16`).
+     - Di `f_7ad048`, `mov w10, #0xc7500000` (`movz w10, #0xc750, lsl #16`) ter-lift sebagai `0xc750`.
+     - Di `LockMutex`/`UnlockMutex`, `mov w21, #0x40000000` (WaitMask) ter-lift sebagai `0x4000`, dan `movn x22, #0xff, lsl #48` ter-lift sebagai `~0xff`.
+  2. Di `guest_svc` (`svcGetInfo`), `id0 = 0x10` adalah `SystemResourceSizeTotal` (dipakai `f_434dff4` / `nn::os::IsVirtualAddressMemoryEnabled()` untuk mengecek apakah Virtual Address Memory aktif). Ketika `0x10` mengembalikan nilai non-zero, `nninitStartup` melompati `SetMemoryHeapSize` + `AllocateMemoryBlock` dan masuk ke jalur Virtual Address Memory (`address = 0, size = 0xf00000000`). Selain itu `0x15` (`TotalNonSystemMemorySize`) dan `0x16` (`UsedNonSystemMemorySize`) di `QueryMemoryInfo` sempat tertukar.
+- **Perbaikan (`tools/lifter/lift.py`, `tools/lifter/run_module.py`, `build/run_main13/lifted.o`):**
+  1. `lift_move_wide` di `lift.py` kini menggeser `shifted = (ins.imm or 0) << (ins.shift or 0)` baik untuk `movz` maupun `movn` (`test_lift.py` -> **125 kasus, 0 gagal**).
+  2. `svcGetInfo` di `run_module.py` mengembalikan `0` untuk `0x10` & `0x11` (`VirtualAddressMemory` nonaktif), `0x0c000000ULL` (192 MB) untuk `0x6` & `0x15` (`TotalMemorySize`), dan `0x02000000ULL + g_heap_size` untuk `0x7` & `0x16` (`UsedMemorySize`).
+  3. Instruksi `mov w10, #0xc7500000` di `f_7ad048_at` pada `build/run_main13/lifted.o` dan `lifted.c` di-patch langsung (beserta `lifted.o.sha`) agar tidak perlu kompilasi ulang 10 menit.
+
+### 6. Sukses Melewati `svcBreak` & Fix Bug Kritis `mvn` dan `madd`/`msub` (Penyebab Memory Fault Round 7 di `f_42f2cec`)
+- **Kemajuan:** Setelah perbaikan `stlxr`, `lift_flags`, `lift_move_wide`, dan `svcGetInfo(0x10)`, **`svcBreak` hilang sepenuhnya** dan `grow.py` berhasil melaju 7 round lagi, mengangkat 6 fungsi SDK baru ke `build/boot_entries.json` (kini total **35 fungsi SDK**):
+  `0x2f2a1c`, `0x2f2cec`, `0x525578`, `0x566238`, `0x347dc0`, `0x53b390`.
+- **Gejala di Round 7:** Eksekusi berhenti dengan:
+  `stopped: an access to memory the guest does not have at 0x265b35f00cc` di dalam `f_42f2cec` (inisialisasi TLSF/slab heap internal `StandardAllocator::Initialize` pada alamat `0x10076000`).
+- **Akar masalah (2 bug di `tools/lifter/lift.py`):**
+  1. **Bug `mvn` di `lift_logic_flags`**: Di `0x2f2e8c` (`mvn x10, x12` diikuti `clz x11, x10`), `lift_logic_flags` tidak pernah menulis `~rn` ke `rd` (`c->x[10]`) dan malah menulis `c->nzcv = flags_set_64((~c->x[12]), (~c->x[12]))`. Padahal di ARM64, `mvn` (`orn rd, xzr, rm`) menulis `~rm` ke `rd` dan **tidak** mengubah `nzcv`.
+  2. **Bug `madd`/`msub` di `lift_mul` (dan `smsubl`/`umsubl` di `lift_mul_long`)**: Di `0x2f2e9c`, instruksi `madd x9, x11, x9, x21` seharusnya menghitung `rd = ra + (rn * rm)` (`base x21 + index x11 * stride 0x70`). Namun `lift_mul` salah menyusun operand menjadi `rn + rm * extra` (`c->x[11] + c->x[9] * c->x[21]`), sehingga mengalikan stride `0x70` dengan base pointer `0x10076000` (`0x70 * 0x10076000 = 0x7033a0000`) dan menghasilkan alamat liar `0x265b35f00cc` saat `str xzr, [x9, #0x90]!` dieksekusi!
+- **Perbaikan (`tools/lifter/lift.py`, `decode_cs.py`, `test_lift.py`):**
+  1. `mvn` di `lift_logic_flags` kini menulis `%s = (%s)(~%s);` ke `rd` (mendukung shift operand di `decode_cs.py`) dan tidak menyentuh `c->nzcv`.
+  2. `madd`/`msub` di `lift_mul` kini menghitung `(%s %s (%s * %s))` dengan urutan `(acc, sign, rn, rm)`.
+  3. `smaddl`/`umaddl`/`smsubl`/`umsubl` di `lift_mul_long` kini menghitung `(%s %s (%s * %s))` dengan urutan `(acc, op, a, b)`.
+  4. Ditambahkan unit test untuk `madd`, `msub`, `smsubl`, dan `mvn` di `test_lift.py` (**129 kasus, 0 gagal**).
+
+### 7. Sukses Inisialisasi `StandardAllocator` & Penambahan `nnosInitialize` Sebelum `nninitStartup`
+- **Kemajuan:** Setelah perbaikan `mvn` dan `madd`/`msub`, `StandardAllocator::Initialize` selesai tanpa error dan `grow.py` melaju 3 round lagi (`0x34d304` `TlsManager::AllocateTlsSlot`, `0x34cf34` `SearchUnusedTlsSlotUnsafe`, `0x34a158` `ThreadManager::SetZeroToAllThreadsTlsSafe` — total **39 fungsi SDK**).
+- **Gejala di Round 4:** `stopped: an access to memory the guest does not have at 0xffffffffffffffff` di dalam `ThreadManager::SetZeroToAllThreadsTlsSafe` (`f_434a158`) saat mengiterasi linked list `m_AllThreadsList` di `0x4cff250` (`ThreadManager` singleton `0x4cff080`).
+- **Akar masalah:** Di alur boot resmi Nintendo Switch (`nn::init::Start` pada `sdk+0x2b0470`), `nnosInitialize(main_thread_handle, argument_addr)` (`sdk+0x351280`) wajib dipanggil **sebelum** `nninitStartup` agar konstruktor `OsResourceManager` (`ThreadManager::ThreadManager()`, `m_AllThreadsList`, `TlsManager`, dan `tpidrro_el0 + 0x1f8`) terinisialisasi. Karena `nnosInitialize` belum dipanggil, `m_AllThreadsList` bernilai `0` sehingga traversal linked list membaca alamat non-kanonik (`0xffffffffffffffff` di Windows SEH).
+- **Perbaikan (`tools/lifter/run_module.py` & `build/boot_entries.json`):**
+  1. Memanggil `nnosInitialize(0x80000001, 0)` di template `HARNESS` tepat sebelum `nninitStartup(&c)`.
+  2. Memperbaiki `svcQueryMemory` (`0x06`) agar meng-nol-kan struct `MemoryInfo` (40 byte) di `c->x[0]`, serta menambahkan handler `0x0c` (`svcGetThreadPriority` -> `44`) dan `0x0e` (`svcGetThreadCoreMask` -> `ideal=0, mask=7`).
+  3. Menambahkan `0x351280` (`nnosInitialize`) ke `build/boot_entries.json`.
+- **Hasil eksekusi berikutnya:** `grow.py` melaju **15 round berturut-turut tanpa crash** (mengangkat `OsResourceManager`, `ThreadManager::ThreadManager`, `TlsManager`, dsb. — total **54 fungsi SDK**) hingga mencapai baris terakhir `nnosInitialize` dan berhenti pada weak symbol opsional `nnosGetDefaultUserExceptionStackForApplication`. Ditambahkan stub return `NULL` + `*out_size = 0` di `modules_source` (`tools/lifter/run_module.py`) agar `nnosInitialize` selesai bersih.
+- **Milestone `nnosInitialize` & `nninitStartup` Tuntas (Round lanjutan):** `grow.py` melaju **17 round berturut-turut tanpa crash** (total **71 fungsi SDK** di `build/boot_entries.json`), menyelesaikan `nnosInitialize` dan `nninitStartup` 100%, dan mulai mengeksekusi `.init_array` (`f_30` -> `StandardAllocator::Allocate` di `0x42f99c0` -> `0x42f49cc`).
+- **Fix OOM kompilasi ulang `lifted.c` (`tools/lifter/run_module.py`):** Saat `--reuse` dijalankan, `run_module.py` sebelumnya menimpa `lifted.c` sambil menambah `\n` baru sehingga hash SHA256 berubah dan memicu kompilasi ulang 267 MB `lifted.c` (OOM). Kini `lifted.c` tidak ditimpa saat `--reuse` bila tidak ada fungsi `main.elf` baru; `build/run_main13/lifted.o` dipulihkan dari `run_main12/lifted.o` dan di-patch `0xc750 -> 0xc7500000` di `0x2536a16`.
+- **Fix Bug Kritis Scaled/Extended Memory Index (`ldr x20, [x9, x8, lsl #3]`):**
+  - Pada 6 round lanjutan (total **77 fungsi SDK**), `TlsHeapCentral::UncacheSmallMemory_` (`0x42f6600`) memicu `NotNMallocPtrError` -> `nnmem_nlib_debug_break` (`0x42ec550`, instruksi trap `0xe7ffdefe`).
+  - **Akar masalah:** `decode_cs.py` dan `lift.py` (`guest_address`/`address_expr`) mengabaikan `shift` (`lsl #3`) dan `ext` (`uxtw`/`sxtw`) pada operand memori berindeks register, sehingga `ldr x20, [x9, x8, lsl #3]` ter-lift sebagai `c->x[9] + c->x[8]` alih-alih `c->x[9] + (c->x[8] << 3)`.
+  - **Perbaikan:** Menambahkan dukungan `ins.ext` dan `ins.shift` pada operand indeks memori (`ldr`/`str` GP & vektor) serta `add`/`sub` extended-register di `decode_cs.py` & `lift.py` (`index_expr`).
+- **Chunked Build `lifted.c` (`tools/lifter/build_lifted_chunks.py`) & Mode Inkremental `grow.py`:**
+  - `main.elf` di-lift ulang secara bersih (253,6 MB, 0 instruksi tak ter-lift), dipecah menjadi **21 chunk** (~12 MB) dan dikompilasi paralel dalam **65,7 detik** tanpa OOM.
+  - `grow.py` kini memakai mode inkremental (`extra_grown.c`) dan timeout 30 detik.
+  - Loop `.init_array` (`f_30`) berhasil berjalan melewati puluhan konstruktor global (`0x44d130`, `0x44d470`, `0x44e780`, `0x451500`), lalu berhenti di `imp_290` (`nn::os::InitializeEvent`) karena stub host `nn_stubs.c` meng-cast alamat guest `0x1322eb8` langsung sebagai pointer host.
+  - **Perbaikan (`tools/lifter/run_module.py`):** `read_stub_signatures` kini mengarahkan seluruh `nn::os::*` dan `nn::lmem::*` yang diekspor `sdk.elf` ke kode native `sdk.elf` (bukan stub host `nn_stubs.c`).
+- **Audit Menyeluruh Lifter & Fix 8 Bug Kritis (`decode_cs.py`, `lift.py`, `run_module.py`):**
+  - Setelah mengarahkan `nn::os::*` ke `sdk.elf`, `.init_array` berhasil mencapai `init_array[267]` dari 282 (`0x7b48e0`) lalu hang di `LockMutex(0x78)` karena `g_HandleStateManager` bernilai `NULL` setelah `HandleStateManager` gagal dibangun di `nninitStartup`.
+  - Audit langsung pada `HandleStateManager` (`0x67f850`) dan `lift.py` mengungkap **8 bug fundamental lifter**:
+    1. `ubfx`/`sbfx`/`ubfiz`/`sbfiz`/`bfi`/`bfxil` menukar `lsb` (`pos`) dan `width` (`sbfiz x0, x22, #4, #32` menjadi `(x22 & 0xf) << 32`!), `sbfiz` tidak sign-extend, `bfxil` salah shift.
+    2. `rbit`/`clz`/`cls`/`rev` 32-bit memakai intrinsik 64-bit (`__builtin_bitreverse64` & `__builtin_clzll`), serta `cls`/`rev16` keliru.
+    3. `stp xzr, ...` / `stp ..., xzr` melewatkan penulisan `0`; `ldp` rawan aliasing saat `rd == rn`; `ldr`/`str`/`ldp`/`stp` vektor kehilangan `writeback`.
+    4. `csinc`/`csinv`/`csneg` memakai `rn` alih-alih `rm`; `cneg`/`cinv` menghitung `rn - 1` dan `rn + ~rm` alih-alih `-rn` dan `~rn`.
+    5. `ccmn` tidak pernah masuk `lift_ccmp`, dan `ccmp`/`ccmn` tidak memuat `#nzcv` pada cabang `else`.
+    6. `cmp`/`cmn`/`adds`/`subs`/`ands` mengabaikan `lsl #12` pada immediate serta `shift`/`ext` pada register.
+    7. `and`/`orr`/`eor`/`orn`/`eon`/`bic`/`bics` mengabaikan `shift` operand (dan `bics` tidak mengeset flags).
+    8. `asr` melakukan unsigned shift alih-alih signed shift; `sdiv` 32-bit meng-cast `int64_t` alih-alih `int32_t` (plus proteksi `/ 0`).
+  - Ditambahkan juga proteksi `svcArbitrateLock` (`addr < 0x10000`) di `run_module.py`. Verifikasi: **`run_tests.py` lulus 6/6 suite (148 kasus di `test_lift.py`, 0 gagal)**.
+- **Fix Bug `strb`/`strh` Salah Rute ke `lift_atomic` & `cond_or_call` Tanpa `return;` (`tools/lifter/lift.py`):**
+  - Setelah re-lift 21 chunk (49,1 detik), `HandleStateManager` selesai dibangun dan `grow.py` melaju 6 round lagi (`0x2f5f9c`..`0x2fcc70`) lalu fault di `0x42fb0f8` (`NumberLineAllocator::Allocate`).
+  - Ditemukan 2 bug lagi di `lift.py`:
+    1. `strb` & `strh` masuk ke `lift_atomic` (baris 226) alih-alih `lift_mem`, sehingga `strb w8, [x9, x10]` meng-nol-kan register indeks `c->x[10] = 0;` (seperti status `stxr`) dan menghilangkan `writeback` (`strb w8, [x9], #1`).
+    2. `cond_or_call` menghasilkan `if (cond) call_at(c, target);` tanpa `return;`, sehingga cabang kondisional lintas batas fungsi jatuh terus (*fall-through*) ke instruksi berikutnya (`memset(0, 0, 0x800)`).
+  - Keduanya sudah diperbaiki (`strb`/`strh` dihapus dari `lift_atomic`, `cond_or_call` menghasilkan `if (cond) { call_at(...); return; }`).
+- **MILESTONE BESAR — Seluruh Boot Pre-Game (`nnosInitialize` → `nninitStartup` → `f_30` `.init_array` 282 konstruktor) 100% TUNTAS!**
+  - Output eksekusi: `calling the entry point f_30` → **`returned: x0=0x133522c pc=0`** tanpa satu pun crash atau error!
+  - Template `HARNESS` di `tools/lifter/run_module.py` kini langsung memanggil **`nnMain` (`f_440`)** tepat setelah `f_30` selesai — kita resmi masuk ke fase eksekusi game utama *1-2-Switch*!
+- **Pemisahan Library In-Process SDK vs Layanan IPC Horizon (`tools/lifter/run_module.py`):**
+  - Di dalam `nnMain`, `sdk.elf` memanggil `malloc` (kini diteruskan ke ekspor `main.elf` `0x7ac6e0` bersama `free`/`calloc`/`realloc`/`aligned_alloc`), lalu memanggil layanan IPC pertama: `nn::oe::SetCpuBoostMode` (`0x4341b00` → `nn::am::GetCommonStateGetter` → `NULL` proxy karena tidak ada daemon `appletOE` di Windows).
+  - `read_stub_signatures` diperbarui agar hanya library *in-process* (`nn::os`, `nn::mem`, `nn::lmem`, `nn::util`, `nn::crypto`, `nn::image`, `nn::fontll`, `nn::diag`) yang memakai kode native `sdk.elf`, sedangkan layanan IPC Horizon (`nn::oe`, `nn::vi`, `nn::fs`, `nn::hid`, `nn::audio`, `nn::account`, `nn::ro`, dsb.) ditangani oleh HLE `runtime/nn/nn_stubs.c`.
 
 ## Log kerja Hermes — 2026-11-16 s/d 17
 

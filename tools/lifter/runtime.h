@@ -56,6 +56,29 @@ static inline uint64_t flags_set_64(uint64_t a, uint64_t b)
     return f;
 }
 
+/* The flags of a 32-bit or 64-bit addition (adds, cmn, ccmn). */
+static inline uint64_t flags_add_32(uint32_t a, uint32_t b)
+{
+    uint64_t f = 0;
+    uint32_t r = a + b;
+    if (r & 0x80000000u) f |= FLAG_N;
+    if (r == 0)          f |= FLAG_Z;
+    if (r < a)           f |= FLAG_C;
+    if (((~(a ^ b)) & (a ^ r)) & 0x80000000u) f |= FLAG_V;
+    return f;
+}
+
+static inline uint64_t flags_add_64(uint64_t a, uint64_t b)
+{
+    uint64_t f = 0;
+    uint64_t r = a + b;
+    if (r & (1ULL << 63)) f |= FLAG_N;
+    if (r == 0)           f |= FLAG_Z;
+    if (r < a)            f |= FLAG_C;
+    if (((~(a ^ b)) & (a ^ r)) & (1ULL << 63)) f |= FLAG_V;
+    return f;
+}
+
 /* The flags of a test: the value is tested against zero, so the flags are the ones
    of a compare against zero. C has no overloading, so the names differ. */
 static inline uint64_t flags_test_32(uint32_t a)
@@ -68,8 +91,49 @@ static inline uint64_t flags_test_64(uint64_t a)
     return flags_set_64(a, 0);
 }
 
-/* The flags of a float compare: the hardware sets N and Z from the unordered result
-   and leaves C and V at zero. */
+/* The add and subtract with carry (adcs, sbcs, ngcs). Subtract with borrow is add
+   with carry of the bitwise complement, as the hardware defines it. */
+static inline uint32_t adc_flags_32(uint32_t a, uint32_t b, uint64_t *nzcv)
+{
+    uint64_t f = 0;
+    uint32_t c = (*nzcv & FLAG_C) ? 1u : 0u;
+    uint32_t r = a + b + c;
+    if (r & 0x80000000u)        f |= FLAG_N;
+    if (r == 0)                 f |= FLAG_Z;
+    if (c ? (r <= a) : (r < a)) f |= FLAG_C;
+    if (((~(a ^ b)) & (a ^ r)) & 0x80000000u) f |= FLAG_V;
+    *nzcv = f;
+    return r;
+}
+
+static inline uint64_t adc_flags_64(uint64_t a, uint64_t b, uint64_t *nzcv)
+{
+    uint64_t f = 0;
+    uint64_t c = (*nzcv & FLAG_C) ? 1ULL : 0ULL;
+    uint64_t r = a + b + c;
+    if (r & (1ULL << 63))       f |= FLAG_N;
+    if (r == 0)                 f |= FLAG_Z;
+    if (c ? (r <= a) : (r < a)) f |= FLAG_C;
+    if (((~(a ^ b)) & (a ^ r)) & (1ULL << 63)) f |= FLAG_V;
+    *nzcv = f;
+    return r;
+}
+
+static inline uint32_t sbc_flags_32(uint32_t a, uint32_t b, uint64_t *nzcv)
+{
+    return adc_flags_32(a, ~b, nzcv);
+}
+
+static inline uint64_t sbc_flags_64(uint64_t a, uint64_t b, uint64_t *nzcv)
+{
+    return adc_flags_64(a, ~b, nzcv);
+}
+
+/* The flags of a float compare (ARMv8 FCMP):
+   a == b -> Z=1, C=1
+   a <  b -> N=1
+   a >  b -> C=1
+   NaN    -> C=1, V=1 */
 static inline uint64_t flags_set_float(double a, double b)
 {
     uint64_t f = 0;
@@ -78,7 +142,9 @@ static inline uint64_t flags_set_float(double a, double b)
     } else if (a < b) {
         f |= FLAG_N;
     } else if (a == b) {
-        f |= FLAG_Z;
+        f |= FLAG_Z | FLAG_C;
+    } else {                         /* a > b */
+        f |= FLAG_C;
     }
     return f;
 }
@@ -220,6 +286,8 @@ static inline uint64_t vec_ins_lane_s(uint64_t v, uint64_t x, int lane)
 
 void *guest_map(uint64_t base, uint64_t size);
 void guest_unmap(void *address, uint64_t size);
+int guest_commit(uint64_t addr, uint64_t size);
+int guest_decommit(uint64_t addr, uint64_t size);
 
 /* The offset between the guest's addresses and the host's. */
 extern uint64_t g_guest_base;
@@ -341,25 +409,23 @@ static inline uint64_t vec_ins_lane_v(uint64_t v, uint64_t x, int lane)
 }
 static inline uint64_t vec_ins_v(uint64_t a, uint64_t b) { return a; }
 
-/* The float operations on a whole vector: the lanes are single-precision. */
+/* The float operations on a whole vector: 2x single-precision lanes in low 64 bits. */
 #define FP_VEC1(name, op)                                                      \
     static inline uint64_t fp_##name##_v(uint64_t a)                           \
-    { uint64_t r = 0;                                                          \
-      uint32_t lanes[4];                                                       \
-      VEC_LANES_S(a, lanes, 4);                                                \
-      for (int i = 0; i < 4; i++) { float fv = (float)lanes[i];                \
-        fv = op; memcpy((uint32_t *)&r + i, &fv, 4); }                         \
-      return r; }
+    { uint32_t lanes[2], out[2];                                               \
+      memcpy(lanes, &a, 8);                                                    \
+      for (int i = 0; i < 2; i++) { float fv; memcpy(&fv, &lanes[i], 4);       \
+        fv = op; memcpy(&out[i], &fv, 4); }                                    \
+      uint64_t r = 0; memcpy(&r, out, 8); return r; }
 
 #define FP_VEC2(name, op)                                                     \
     static inline uint64_t fp_##name##_v(uint64_t a, uint64_t b)              \
-    { uint64_t r = 0;                                                          \
-      uint32_t la[4], lb[4];                                                   \
-      for (int i = 0; i < 4; i++) { la[i] = ((uint32_t *)&a)[i];                \
-                                    lb[i] = ((uint32_t *)&b)[i]; }              \
-      for (int i = 0; i < 4; i++) { float fu = (float)la[i], fv = (float)lb[i];\
-        fu = op; memcpy((uint32_t *)&r + i, &fu, 4); }                         \
-      return r; }
+    { uint32_t la[2], lb[2], out[2];                                          \
+      memcpy(la, &a, 8); memcpy(lb, &b, 8);                                   \
+      for (int i = 0; i < 2; i++) { float fu, fv;                             \
+        memcpy(&fu, &la[i], 4); memcpy(&fv, &lb[i], 4);                       \
+        fu = op; memcpy(&out[i], &fu, 4); }                                   \
+      uint64_t r = 0; memcpy(&r, out, 8); return r; }
 
 /* ---- the vector operations that the game uses ----
    The vector registers are held as raw bits: the low half is the lower 64 bits and
@@ -369,64 +435,68 @@ static inline uint64_t vec_ins_v(uint64_t a, uint64_t b) { return a; }
    ARM64's vector instructions have one, two or three operands, so each helper has
    one function per number of operands; the lifter picks the one that fits. */
 
-/* The lanes of a vector: the array has to be declared by the caller. A vector
-   register is 128 bits, held as two halves, so the lanes are read from both. */
+/* The lanes of a vector: 2x 32-bit lanes in low 64 bits. */
 #define VEC_LANES_S(v, out, count)                                             \
     for (int i = 0; i < count && i < 2; i++) out[i] = ((uint32_t *)&(v))[i];
 
 #define VEC_PAIR_S(a, b, xa, xb, count)                                        \
-    for (int i = 0; i < count; i++) { xa[i] = ((uint32_t *)&(a))[i];             \
-                                      xb[i] = ((uint32_t *)&(b))[i]; }
+    for (int i = 0; i < count && i < 2; i++) { xa[i] = ((uint32_t *)&(a))[i];  \
+                                               xb[i] = ((uint32_t *)&(b))[i]; }
 
 /* The comparison of two vectors against a third: the result is all ones where the
    test holds. The kinds are the ones the instructions use. */
 static inline uint64_t vec_cmp_s3(uint64_t a, uint64_t b, uint64_t c, int kind)
 {
-    uint32_t x[4], y[4], z[4];
-    VEC_PAIR_S(a, b, x, y, 4);
-    VEC_LANES_S(c, z, 4);
-    uint64_t r = 0;
-    for (int i = 0; i < 4; i++) {
+    (void)a;
+    uint32_t y[2], z[2], out[2] = {0, 0};
+    memcpy(y, &b, 8);
+    memcpy(z, &c, 8);
+    for (int i = 0; i < 2; i++) {
         int yes = 0;
-        float fx = (float)x[i], fz = (float)z[i];
+        float fy, fz;
+        memcpy(&fy, &y[i], 4);
+        memcpy(&fz, &z[i], 4);
         switch (kind) {
-        case 0: yes = (fx == fz); break;      /* cmeq */
-        case 1: yes = (fx > fz); break;       /* cmgt */
-        case 2: yes = (fx >= fz); break;      /* cmge */
-        case 3: yes = ((uint32_t)fx > (uint32_t)fz); break;   /* cmhi */
-        case 4: yes = ((uint32_t)fx >= (uint32_t)fz); break;  /* cmhs */
-        case 5: yes = (fx < fz); break;       /* cmlt */
-        case 6: yes = (fx <= fz); break;      /* cmle */
+        case 0: yes = (fy == fz); break;      /* cmeq */
+        case 1: yes = (fy > fz); break;       /* cmgt */
+        case 2: yes = (fy >= fz); break;      /* cmge */
+        case 3: yes = (y[i] > z[i]); break;   /* cmhi */
+        case 4: yes = (y[i] >= z[i]); break;  /* cmhs */
+        case 5: yes = (fy < fz); break;       /* cmlt */
+        case 6: yes = (fy <= fz); break;      /* cmle */
         default: yes = 0; break;
         }
-        if (yes)
-            ((uint32_t *)&r)[i] = 0xffffffffu;
+        if (yes) out[i] = 0xffffffffu;
     }
+    uint64_t r = 0;
+    memcpy(&r, out, 8);
     return r;
 }
 
 /* The comparison against zero: cmeq v0.2s, v1.2s, #0 */
 static inline uint64_t vec_cmp_zero(uint64_t a, uint64_t b, int kind)
 {
-    uint32_t x[4], y[4];
-    VEC_PAIR_S(a, b, x, y, 4);
-    uint64_t r = 0;
-    for (int i = 0; i < 4; i++) {
-        float fy = (float)y[i];
+    (void)a;
+    uint32_t y[2], out[2] = {0, 0};
+    memcpy(y, &b, 8);
+    for (int i = 0; i < 2; i++) {
+        float fy;
+        memcpy(&fy, &y[i], 4);
         int yes = 0;
         switch (kind) {
         case 0: yes = (fy == 0.0f); break;
         case 1: yes = (fy > 0.0f); break;
         case 2: yes = (fy >= 0.0f); break;
-        case 3: yes = ((uint32_t)fy > 0u); break;
-        case 4: yes = ((uint32_t)fy >= 0u); break;
+        case 3: yes = (y[i] > 0u); break;
+        case 4: yes = (y[i] >= 0u); break;
         case 5: yes = (fy < 0.0f); break;
         case 6: yes = (fy <= 0.0f); break;
         default: yes = 0; break;
         }
-        if (yes)
-            ((uint32_t *)&r)[i] = 0xffffffffu;
+        if (yes) out[i] = 0xffffffffu;
     }
+    uint64_t r = 0;
+    memcpy(&r, out, 8);
     return r;
 }
 
@@ -457,15 +527,16 @@ static inline uint64_t vec_mvn2(uint64_t a, uint64_t b) { (void)a; return ~b; }
 static inline uint64_t vec_mvn1(uint64_t a) { return ~a; }
 static inline uint64_t vec_neg1(uint64_t a)
 {
-    uint32_t x[4];
-    VEC_LANES_S(a, x, 4);
-    uint64_t r = 0;
-    for (int i = 0; i < 4; i++) {
+    uint32_t x[2], out[2];
+    memcpy(x, &a, 8);
+    for (int i = 0; i < 2; i++) {
         float f;
         memcpy(&f, &x[i], 4);
         float v = -f;
-        memcpy((uint32_t *)&r + i, &v, 4);
+        memcpy(&out[i], &v, 4);
     }
+    uint64_t r = 0;
+    memcpy(&r, out, 8);
     return r;
 }
 static inline uint64_t vec_neg2(uint64_t a, uint64_t b) { (void)a; return vec_neg1(b); }
@@ -491,18 +562,20 @@ static inline uint64_t vec_bsl3(uint64_t a, uint64_t b, uint64_t c)
 static inline uint64_t vec_bsl2(uint64_t a, uint64_t b) { return a & b; }
 static inline uint64_t vec_bsl1(uint64_t a) { return a; }
 
-/* Reciprocal square root estimate (frsqrte) */
+/* Reciprocal square root estimate (frsqrte): 2x f32 lanes in low 64 bits */
 static inline uint64_t vec_frsqrte1(uint64_t a)
 {
-    uint32_t x[4];
-    VEC_LANES_S(a, x, 4);
-    uint64_t r = 0;
-    for (int i = 0; i < 4; i++) {
+    uint32_t x[2];
+    memcpy(x, &a, 8);
+    uint32_t out[2];
+    for (int i = 0; i < 2; i++) {
         float f;
         memcpy(&f, &x[i], 4);
         float v = (f > 0.0f) ? (1.0f / sqrtf(f)) : 0.0f;
-        memcpy((uint32_t *)&r + i, &v, 4);
+        memcpy(&out[i], &v, 4);
     }
+    uint64_t r = 0;
+    memcpy(&r, out, 8);
     return r;
 }
 static inline uint64_t vec_frsqrte2(uint64_t a, uint64_t b)
@@ -515,16 +588,18 @@ static inline uint64_t vec_frsqrte2(uint64_t a, uint64_t b)
 static inline uint64_t vec_frsqrts3(uint64_t a, uint64_t b, uint64_t c)
 {
     (void)a;
-    uint32_t x[4], y[4];
-    VEC_PAIR_S(b, c, x, y, 4);
-    uint64_t r = 0;
-    for (int i = 0; i < 4; i++) {
+    uint32_t x[2], y[2], out[2];
+    memcpy(x, &b, 8);
+    memcpy(y, &c, 8);
+    for (int i = 0; i < 2; i++) {
         float fb, fc;
         memcpy(&fb, &x[i], 4);
         memcpy(&fc, &y[i], 4);
         float v = (3.0f - fb * fc) * 0.5f;
-        memcpy((uint32_t *)&r + i, &v, 4);
+        memcpy(&out[i], &v, 4);
     }
+    uint64_t r = 0;
+    memcpy(&r, out, 8);
     return r;
 }
 static inline uint64_t vec_frsqrts2(uint64_t a, uint64_t b) { return vec_frsqrts3(a, a, b); }
@@ -565,14 +640,16 @@ static inline uint64_t vec_fmla1(uint64_t a) { return a; }
 static inline uint64_t vec_fmla2(uint64_t a, uint64_t b) { (void)a; (void)b; return a; }
 static inline uint64_t vec_fmla3(uint64_t a, uint64_t b, uint64_t c)
 {
-    uint32_t x[4], y[4], z[4];
-    VEC_PAIR_S(a, b, x, y, 4);
-    VEC_LANES_S(c, z, 4);
-    uint64_t r = 0;
-    for (int i = 0; i < 4; i++) {
-        float v = (float)x[i] + (float)y[i] * (float)z[i];
-        memcpy((uint32_t *)&r + i, &v, 4);
+    uint32_t x[2], y[2], z[2], out[2];
+    memcpy(x, &a, 8); memcpy(y, &b, 8); memcpy(z, &c, 8);
+    for (int i = 0; i < 2; i++) {
+        float fa, fb, fc;
+        memcpy(&fa, &x[i], 4); memcpy(&fb, &y[i], 4); memcpy(&fc, &z[i], 4);
+        float v = fa + fb * fc;
+        memcpy(&out[i], &v, 4);
     }
+    uint64_t r = 0;
+    memcpy(&r, out, 8);
     return r;
 }
 
@@ -580,55 +657,54 @@ static inline uint64_t vec_fmls1(uint64_t a) { return a; }
 static inline uint64_t vec_fmls2(uint64_t a, uint64_t b) { (void)a; (void)b; return a; }
 static inline uint64_t vec_fmls3(uint64_t a, uint64_t b, uint64_t c)
 {
-    uint32_t x[4], y[4], z[4];
-    VEC_PAIR_S(a, b, x, y, 4);
-    VEC_LANES_S(c, z, 4);
-    uint64_t r = 0;
-    for (int i = 0; i < 4; i++) {
-        float v = (float)x[i] - (float)y[i] * (float)z[i];
-        memcpy((uint32_t *)&r + i, &v, 4);
+    uint32_t x[2], y[2], z[2], out[2];
+    memcpy(x, &a, 8); memcpy(y, &b, 8); memcpy(z, &c, 8);
+    for (int i = 0; i < 2; i++) {
+        float fa, fb, fc;
+        memcpy(&fa, &x[i], 4); memcpy(&fb, &y[i], 4); memcpy(&fc, &z[i], 4);
+        float v = fa - fb * fc;
+        memcpy(&out[i], &v, 4);
     }
+    uint64_t r = 0;
+    memcpy(&r, out, 8);
     return r;
 }
 
-/* The reciprocal, and the reciprocal with the estimate in the high half. */
+/* Reciprocal step (frecps): 2.0 - b * c */
 static inline uint64_t vec_frecps1(uint64_t a) { return a; }
-static inline uint64_t vec_frecps2(uint64_t a, uint64_t b)
-{
-    uint32_t x[4], y[4];
-    VEC_PAIR_S(a, b, x, y, 4);
-    uint64_t r = 0;
-    for (int i = 0; i < 4; i++) {
-        float v = 1.0f / (float)x[i];
-        memcpy((uint32_t *)&r + i, &v, 4);
-    }
-    return r;
-}
 static inline uint64_t vec_frecps3(uint64_t a, uint64_t b, uint64_t c)
 {
-    uint32_t x[4], y[4], z[4];
-    VEC_PAIR_S(a, b, x, y, 4);
-    VEC_LANES_S(c, z, 4);
-    uint64_t r = 0;
-    for (int i = 0; i < 4; i++) {
-        float v = 1.0f / (float)x[i];
-        memcpy((uint32_t *)&r + i, &v, 4);
+    (void)a;
+    uint32_t x[2], y[2], out[2];
+    memcpy(x, &b, 8); memcpy(y, &c, 8);
+    for (int i = 0; i < 2; i++) {
+        float fb, fc;
+        memcpy(&fb, &x[i], 4); memcpy(&fc, &y[i], 4);
+        float v = 2.0f - fb * fc;
+        memcpy(&out[i], &v, 4);
     }
+    uint64_t r = 0;
+    memcpy(&r, out, 8);
     return r;
 }
+static inline uint64_t vec_frecps2(uint64_t a, uint64_t b) { return vec_frecps3(a, a, b); }
 
+/* Reciprocal estimate (frecpe): 1.0 / b */
 static inline uint64_t vec_frecpe1(uint64_t a)
 {
-    uint32_t x[4];
-    VEC_LANES_S(a, x, 4);
-    uint64_t r = 0;
-    for (int i = 0; i < 4; i++) {
-        float v = 1.0f / (float)x[i];
-        memcpy((uint32_t *)&r + i, &v, 4);
+    uint32_t x[2], out[2];
+    memcpy(x, &a, 8);
+    for (int i = 0; i < 2; i++) {
+        float f;
+        memcpy(&f, &x[i], 4);
+        float v = (f != 0.0f) ? (1.0f / f) : 0.0f;
+        memcpy(&out[i], &v, 4);
     }
+    uint64_t r = 0;
+    memcpy(&r, out, 8);
     return r;
 }
-static inline uint64_t vec_frecpe2(uint64_t a, uint64_t b) { return vec_frecpe1(a); }
+static inline uint64_t vec_frecpe2(uint64_t a, uint64_t b) { (void)a; return vec_frecpe1(b); }
 
 /* The table lookup: the bytes of the source registers are gathered by the indices
    of the last register. */
@@ -727,15 +803,29 @@ static inline uint64_t fp_fmadd_s(uint64_t a, uint64_t b, uint64_t c)
 
 static inline uint64_t fp_fmsub_s(uint64_t a, uint64_t b, uint64_t c)
 {
-    float v = fp_s(a) * fp_s(b) - fp_s(c);
+    /* AArch64 fmsub Sd, Sn, Sm, Sa => Sa - (Sn * Sm) */
+    float v = fp_s(c) - fp_s(a) * fp_s(b);
     return fp_to_s(v);
 }
 
-/* The negated fused forms: FNMSUB is -(Ra - Rn*Rm), FNMADD is -(Ra + Rn*Rm). */
+static inline uint64_t fp_fmadd_d(uint64_t a, uint64_t b, uint64_t c)
+{
+    double v = fp_d(a) * fp_d(b) + fp_d(c);
+    return fp_to_d(v);
+}
+
+static inline uint64_t fp_fmsub_d(uint64_t a, uint64_t b, uint64_t c)
+{
+    /* AArch64 fmsub Dd, Dn, Dm, Da => Da - (Dn * Dm) */
+    double v = fp_d(c) - fp_d(a) * fp_d(b);
+    return fp_to_d(v);
+}
+
+/* The negated fused forms: FNMSUB is (Rn*Rm - Ra), FNMADD is -(Ra + Rn*Rm). */
 static inline uint64_t fp_fnmsub_s(uint64_t a, uint64_t b, uint64_t c)
 {
     float v = fp_s(a) * fp_s(b) - fp_s(c);
-    return fp_to_s(-v);
+    return fp_to_s(v);
 }
 
 static inline uint64_t fp_fnmadd_s(uint64_t a, uint64_t b, uint64_t c)
@@ -747,7 +837,7 @@ static inline uint64_t fp_fnmadd_s(uint64_t a, uint64_t b, uint64_t c)
 static inline uint64_t fp_fnmsub_d(uint64_t a, uint64_t b, uint64_t c)
 {
     double v = fp_d(a) * fp_d(b) - fp_d(c);
-    return fp_to_d(-v);
+    return fp_to_d(v);
 }
 
 static inline uint64_t fp_fnmadd_d(uint64_t a, uint64_t b, uint64_t c)
@@ -756,11 +846,51 @@ static inline uint64_t fp_fnmadd_d(uint64_t a, uint64_t b, uint64_t c)
     return fp_to_d(-v);
 }
 
-/* The pairwise forms, on the vector register. */
-static inline uint64_t fp_faddp_v(uint64_t a, uint64_t b) { return fp_faddp_d(a, b); }
-static inline uint64_t fp_fmulp_v(uint64_t a, uint64_t b) { return fp_fmulp_d(a, b); }
-static inline uint64_t fp_fsubp_v(uint64_t a, uint64_t b) { return fp_fsubp_d(a, b); }
-static inline uint64_t fp_fdivp_v(uint64_t a, uint64_t b) { return fp_fdivp_d(a, b); }
+/* The pairwise forms, on the 2x32-bit float vector register (faddp vD.2s, vN.2s, vM.2s). */
+static inline uint64_t fp_faddp_v(uint64_t a, uint64_t b)
+{
+    float fa[2], fb[2], out[2];
+    memcpy(fa, &a, 8);
+    memcpy(fb, &b, 8);
+    out[0] = fa[0] + fa[1];
+    out[1] = fb[0] + fb[1];
+    uint64_t r = 0;
+    memcpy(&r, out, 8);
+    return r;
+}
+static inline uint64_t fp_fmulp_v(uint64_t a, uint64_t b)
+{
+    float fa[2], fb[2], out[2];
+    memcpy(fa, &a, 8);
+    memcpy(fb, &b, 8);
+    out[0] = fa[0] * fa[1];
+    out[1] = fb[0] * fb[1];
+    uint64_t r = 0;
+    memcpy(&r, out, 8);
+    return r;
+}
+static inline uint64_t fp_fsubp_v(uint64_t a, uint64_t b)
+{
+    float fa[2], fb[2], out[2];
+    memcpy(fa, &a, 8);
+    memcpy(fb, &b, 8);
+    out[0] = fa[0] - fa[1];
+    out[1] = fb[0] - fb[1];
+    uint64_t r = 0;
+    memcpy(&r, out, 8);
+    return r;
+}
+static inline uint64_t fp_fdivp_v(uint64_t a, uint64_t b)
+{
+    float fa[2], fb[2], out[2];
+    memcpy(fa, &a, 8);
+    memcpy(fb, &b, 8);
+    out[0] = fa[0] / fa[1];
+    out[1] = fb[0] / fb[1];
+    uint64_t r = 0;
+    memcpy(&r, out, 8);
+    return r;
+}
 
 static inline uint64_t fp_faddp_pair_s(uint64_t a)
 {
@@ -907,9 +1037,11 @@ static inline void vecq_pf64(uint8_t *b, int lane, double d)
 
 /* the operations, as numbers the lifter picks */
 enum { VQ_FMLA = 1, VQ_FMLS, VQ_FADD, VQ_FSUB, VQ_FMUL, VQ_FDIV,
-       VQ_FMAX, VQ_FMIN, VQ_FMAXNM, VQ_FMINNM, VQ_FABD };
+       VQ_FMAX, VQ_FMIN, VQ_FMAXNM, VQ_FMINNM, VQ_FABD, VQ_FRSQRTS, VQ_FRECPS };
 enum { VQ_FNEG = 1, VQ_FABS, VQ_FSQRT, VQ_FRINTM, VQ_FRINTN, VQ_FRINTP,
-       VQ_FRINTZ, VQ_FRINTA, VQ_FRINTX, VQ_FRINTI };
+       VQ_FRINTZ, VQ_FRINTA, VQ_FRINTX, VQ_FRINTI, VQ_FRSQRTE, VQ_FRECPE,
+       VQ_SCVTF, VQ_UCVTF, VQ_FCVTZS, VQ_FCVTZU, VQ_FCVTAS, VQ_FCVTAU,
+       VQ_FCVTMS, VQ_FCVTMU, VQ_FCVTPS, VQ_FCVTPU, VQ_FCVTNS, VQ_FCVTNU };
 enum { VQ_AND = 1, VQ_ORR, VQ_EOR, VQ_ORN, VQ_EON, VQ_BSL, VQ_BIT, VQ_BIF,
        VQ_NOT, VQ_NEG, VQ_ADD, VQ_SUB, VQ_SMAX, VQ_SMIN, VQ_UMAX, VQ_UMIN };
 enum { VQ_CMEQ = 1, VQ_CMGT, VQ_CMGE, VQ_CMHI, VQ_CMHS, VQ_CMLO, VQ_CMLT, VQ_CMLE,
@@ -966,10 +1098,42 @@ static inline void vecq_fma4(uint64_t *d, uint64_t *dh,
                         break;                                                 \
         case VQ_FMINNM: r = (x != x) ? y : ((y != y) ? x : (x < y ? x : y));    \
                         break;                                                 \
+        case VQ_FRSQRTS: r = (T)(((T)3.0 - x * y) * (T)0.5); break;            \
+        case VQ_FRECPS:  r = (T)((T)2.0 - x * y); break;                       \
         default:        r = x > y ? (x - y) : (y - x); break;   /* fabd */     \
         }                                                                      \
         put(out, i, r);                                                        \
     }
+
+static inline void vecq_tbl1(uint64_t *d, uint64_t *dh,
+                             const uint64_t *t0, const uint64_t *t0h,
+                             const uint64_t *idx, const uint64_t *idxh,
+                             int nbytes)
+{
+    uint8_t tbl[16], id[16], out[16];
+    memset(out, 0, 16);
+    vecq_in(t0, t0h, tbl);
+    vecq_in(idx, idxh, id);
+    for (int i = 0; i < nbytes && i < 16; i++)
+        out[i] = (id[i] < 16) ? tbl[id[i]] : 0;
+    vecq_out(d, dh, out);
+}
+
+static inline void vecq_tbl2(uint64_t *d, uint64_t *dh,
+                             const uint64_t *t0, const uint64_t *t0h,
+                             const uint64_t *t1, const uint64_t *t1h,
+                             const uint64_t *idx, const uint64_t *idxh,
+                             int nbytes)
+{
+    uint8_t tbl[32], id[16], out[16];
+    memset(out, 0, 16);
+    vecq_in(t0, t0h, tbl);
+    vecq_in(t1, t1h, tbl + 16);
+    vecq_in(idx, idxh, id);
+    for (int i = 0; i < nbytes && i < 16; i++)
+        out[i] = (id[i] < 32) ? tbl[id[i]] : 0;
+    vecq_out(d, dh, out);
+}
 
 static inline void vecq_fp3(uint64_t *d, uint64_t *dh,
                             const uint64_t *a, const uint64_t *ah,
@@ -1000,35 +1164,83 @@ static inline void vecq_fp2(uint64_t *d, uint64_t *dh,
     vecq_in(a, ah, da);
     for (int i = 0; i < count; i++) {
         if (es == 32) {
-            float x = vecq_f32(da, i), r;
-            switch (op) {
-            case VQ_FNEG:   r = -x; break;
-            case VQ_FABS:   r = x < 0 ? -x : x; break;
-            case VQ_FSQRT:  r = sqrtf(x); break;
-            case VQ_FRINTM: r = floorf(x); break;
-            case VQ_FRINTN: r = nearbyintf(x); break;
-            case VQ_FRINTP: r = ceilf(x); break;
-            case VQ_FRINTZ: r = truncf(x); break;
-            case VQ_FRINTX: r = rintf(x); break;
-            case VQ_FRINTI: r = rintf(x); break;
-            default:        r = roundf(x); break;
+            if (op == VQ_SCVTF || op == VQ_UCVTF) {
+                uint32_t u = (uint32_t)vecq_u(da, 32, i);
+                float r = (op == VQ_SCVTF) ? (float)(int32_t)u : (float)u;
+                vecq_pf32(out, i, r);
+            } else if (op >= VQ_FCVTZS && op <= VQ_FCVTNU) {
+                float x = vecq_f32(da, i);
+                uint32_t u = 0;
+                switch (op) {
+                case VQ_FCVTZS: u = (uint32_t)(int32_t)x; break;
+                case VQ_FCVTZU: u = (uint32_t)(x < 0.0f ? 0.0f : x); break;
+                case VQ_FCVTAS: u = (uint32_t)(int32_t)roundf(x); break;
+                case VQ_FCVTAU: u = (uint32_t)(x < 0.0f ? 0.0f : roundf(x)); break;
+                case VQ_FCVTMS: u = (uint32_t)(int32_t)floorf(x); break;
+                case VQ_FCVTMU: u = (uint32_t)(x < 0.0f ? 0.0f : floorf(x)); break;
+                case VQ_FCVTPS: u = (uint32_t)(int32_t)ceilf(x); break;
+                case VQ_FCVTPU: u = (uint32_t)(x < 0.0f ? 0.0f : ceilf(x)); break;
+                case VQ_FCVTNS: u = (uint32_t)(int32_t)nearbyintf(x); break;
+                default:        u = (uint32_t)(x < 0.0f ? 0.0f : nearbyintf(x)); break;
+                }
+                vecq_put(out, 32, i, u);
+            } else {
+                float x = vecq_f32(da, i), r;
+                switch (op) {
+                case VQ_FNEG:   r = -x; break;
+                case VQ_FABS:   r = x < 0 ? -x : x; break;
+                case VQ_FSQRT:  r = sqrtf(x); break;
+                case VQ_FRINTM: r = floorf(x); break;
+                case VQ_FRINTN: r = nearbyintf(x); break;
+                case VQ_FRINTP: r = ceilf(x); break;
+                case VQ_FRINTZ: r = truncf(x); break;
+                case VQ_FRINTX: r = rintf(x); break;
+                case VQ_FRINTI: r = rintf(x); break;
+                case VQ_FRSQRTE: r = (x > 0.0f) ? (1.0f / sqrtf(x)) : 0.0f; break;
+                case VQ_FRECPE:  r = (x != 0.0f) ? (1.0f / x) : 0.0f; break;
+                default:        r = roundf(x); break;
+                }
+                vecq_pf32(out, i, r);
             }
-            vecq_pf32(out, i, r);
         } else {
-            double x = vecq_f64(da, i), r;
-            switch (op) {
-            case VQ_FNEG:   r = -x; break;
-            case VQ_FABS:   r = x < 0 ? -x : x; break;
-            case VQ_FSQRT:  r = sqrt(x); break;
-            case VQ_FRINTM: r = floor(x); break;
-            case VQ_FRINTN: r = nearbyint(x); break;
-            case VQ_FRINTP: r = ceil(x); break;
-            case VQ_FRINTZ: r = trunc(x); break;
-            case VQ_FRINTX: r = rint(x); break;
-            case VQ_FRINTI: r = rint(x); break;
-            default:        r = round(x); break;
+            if (op == VQ_SCVTF || op == VQ_UCVTF) {
+                uint64_t u = vecq_u(da, 64, i);
+                double r = (op == VQ_SCVTF) ? (double)(int64_t)u : (double)u;
+                vecq_pf64(out, i, r);
+            } else if (op >= VQ_FCVTZS && op <= VQ_FCVTNU) {
+                double x = vecq_f64(da, i);
+                uint64_t u = 0;
+                switch (op) {
+                case VQ_FCVTZS: u = (uint64_t)(int64_t)x; break;
+                case VQ_FCVTZU: u = (uint64_t)(x < 0.0 ? 0.0 : x); break;
+                case VQ_FCVTAS: u = (uint64_t)(int64_t)round(x); break;
+                case VQ_FCVTAU: u = (uint64_t)(x < 0.0 ? 0.0 : round(x)); break;
+                case VQ_FCVTMS: u = (uint64_t)(int64_t)floor(x); break;
+                case VQ_FCVTMU: u = (uint64_t)(x < 0.0 ? 0.0 : floor(x)); break;
+                case VQ_FCVTPS: u = (uint64_t)(int64_t)ceil(x); break;
+                case VQ_FCVTPU: u = (uint64_t)(x < 0.0 ? 0.0 : ceil(x)); break;
+                case VQ_FCVTNS: u = (uint64_t)(int64_t)nearbyint(x); break;
+                default:        u = (uint64_t)(x < 0.0 ? 0.0 : nearbyint(x)); break;
+                }
+                vecq_put(out, 64, i, u);
+            } else {
+                double x = vecq_f64(da, i), r;
+                switch (op) {
+                case VQ_FNEG:   r = -x; break;
+                case VQ_FABS:   r = x < 0 ? -x : x; break;
+                case VQ_FSQRT:  r = sqrt(x); break;
+                case VQ_FRINTM: r = floor(x); break;
+                case VQ_FRINTN: r = nearbyint(x); break;
+                case VQ_FRINTP: r = ceil(x); break;
+                case VQ_FRINTZ: r = trunc(x); break;
+                case VQ_FRINTX: r = rint(x); break;
+                case VQ_FRINTI: r = rint(x); break;
+                case VQ_FRSQRTE: r = (x > 0.0) ? (1.0 / sqrt(x)) : 0.0; break;
+                case VQ_FRECPE:  r = (x != 0.0) ? (1.0 / x) : 0.0; break;
+                default:        r = round(x); break;
+                }
+                vecq_pf64(out, i, r);
             }
-            vecq_pf64(out, i, r);
         }
     }
     vecq_tail(out, es, count);
@@ -1135,10 +1347,11 @@ static inline void vecq_perm(uint64_t *d, uint64_t *dh,
     memset(out, 0, sizeof out);
     switch (op) {
     case VQ_EXT: {
+        int n = (count == 8) ? 8 : 16;
         uint8_t both[32];
-        memcpy(both, da, 16);
-        memcpy(both + 16, db, 16);
-        memcpy(out, both + imm, 16);
+        memcpy(both, da, (size_t)n);
+        memcpy(both + n, db, (size_t)n);
+        memcpy(out, both + (imm & (n - 1)), (size_t)n);
         break;
     }
     case VQ_ZIP1:
@@ -1339,7 +1552,7 @@ static inline void vecq_dup_lane(uint64_t *d, uint64_t *dh,
 {
     uint8_t da[16];
     vecq_in(a, ah, da);
-    uint64_t v = vecq_u(da, es, lane % count);
+    uint64_t v = vecq_u(da, es, lane % vecq_lanes(es));
     memset(da, 0, sizeof da);
     for (int i = 0; i < count; i++)
         vecq_put(da, es, i, v);
@@ -2052,6 +2265,31 @@ static inline void vecq_sha256su1(uint64_t *d, uint64_t *dh,
 /* the system calls of the guest. The number says which one it is; the runtime
    answers each in its own way, and an unknown one is reported. */
 void guest_svc(Ctx *c, uint64_t number);
+
+/* The address of the thread's own block, which the guest reads from tpidrro_el0 and
+   reaches its thread-local data through. The runtime gives one out, zeroed, the first
+   time it is asked for. */
+uint64_t guest_thread_pointer(void);
+void guest_set_thread_pointer(uint64_t address);
+void guest_set_tpidrro(uint64_t address);
+
+/* Per-thread exclusive monitor for AArch64 ldaxr/ldxr -> stlxr/stxr CAS loops. */
+static _Thread_local uint64_t g_excl_val;
+static inline uint8_t  excl_ld8 (const void *p) { uint8_t  v = __atomic_load_n((const uint8_t  *)p, __ATOMIC_ACQUIRE); g_excl_val = v; return v; }
+static inline uint16_t excl_ld16(const void *p) { uint16_t v = __atomic_load_n((const uint16_t *)p, __ATOMIC_ACQUIRE); g_excl_val = v; return v; }
+static inline uint32_t excl_ld32(const void *p) { uint32_t v = __atomic_load_n((const uint32_t *)p, __ATOMIC_ACQUIRE); g_excl_val = v; return v; }
+static inline uint64_t excl_ld64(const void *p) { uint64_t v = __atomic_load_n((const uint64_t *)p, __ATOMIC_ACQUIRE); g_excl_val = v; return v; }
+static inline uint32_t excl_st8 (void *p, uint8_t  v) { uint8_t  e = (uint8_t )g_excl_val; return __atomic_compare_exchange_n((uint8_t  *)p, &e, v, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED) ? 0u : 1u; }
+static inline uint32_t excl_st16(void *p, uint16_t v) { uint16_t e = (uint16_t)g_excl_val; return __atomic_compare_exchange_n((uint16_t *)p, &e, v, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED) ? 0u : 1u; }
+static inline uint32_t excl_st32(void *p, uint32_t v) { uint32_t e = (uint32_t)g_excl_val; return __atomic_compare_exchange_n((uint32_t *)p, &e, v, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED) ? 0u : 1u; }
+static inline uint32_t excl_st64(void *p, uint64_t v) { uint64_t e = (uint64_t)g_excl_val; return __atomic_compare_exchange_n((uint64_t *)p, &e, v, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED) ? 0u : 1u; }
+/* the system counter at 19.2 MHz, as cntpct_el0 and svcGetSystemTick give it */
+uint64_t guest_tick(void);
+/* the floating-point control and status registers */
+uint64_t guest_get_fpcr(void);
+void guest_set_fpcr(uint64_t value);
+uint64_t guest_get_fpsr(void);
+void guest_set_fpsr(uint64_t value);
 
 /* ---- the calls the lifted code makes ---- */
 

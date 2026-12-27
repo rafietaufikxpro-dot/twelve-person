@@ -95,6 +95,7 @@ VKD(vkEndCommandBuffer);
 VKD(vkResetCommandBuffer);
 VKD(vkCmdPipelineBarrier);
 VKD(vkCmdClearColorImage);
+VKD(vkCmdCopyImage);
 VKD(vkCreateSemaphore);
 VKD(vkDestroySemaphore);
 VKD(vkCreateFence);
@@ -184,6 +185,7 @@ static int load_device(VkInstance inst, VkDevice dev)
     LOAD_D(vkResetCommandBuffer)
     LOAD_D(vkCmdPipelineBarrier)
     LOAD_D(vkCmdClearColorImage)
+    LOAD_D(vkCmdCopyImage)
     LOAD_D(vkCreateSemaphore)
     LOAD_D(vkDestroySemaphore)
     LOAD_D(vkCreateFence)
@@ -265,6 +267,19 @@ PFN_vkVoidFunction nvn_vk_get_device_fn(const char *name)
 {
     if (!g_vkGetDeviceProcAddr || !g_device || !name) return NULL;
     return g_vkGetDeviceProcAddr(g_device, name);
+}
+
+uint32_t nvn_vk_find_memory_type(uint32_t type_filter, uint32_t props)
+{
+    if (!g_pdev || !vkGetPhysicalDeviceMemoryProperties) return UINT32_MAX;
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(g_pdev, &mp);
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+        if ((type_filter & (1u << i)) &&
+            (mp.memoryTypes[i].propertyFlags & props) == props)
+            return i;
+    }
+    return UINT32_MAX;
 }
 
 /* ---------------------------------------------------------------- helpers */
@@ -465,18 +480,7 @@ static int create_device(void)
 
 int nvn_vk_rebuild_swapchain(void)
 {
-    if (g_device != VK_NULL_HANDLE)
-        vkDeviceWaitIdle(g_device);
-
-    /* destroy old image views */
-    for (uint32_t i = 0; i < g_sc_count; i++) {
-        if (g_sc_views[i] != VK_NULL_HANDLE) {
-            vkDestroyImageView(g_device, g_sc_views[i], NULL);
-            g_sc_views[i] = VK_NULL_HANDLE;
-        }
-    }
-
-    /* query surface capabilities */
+    /* query surface capabilities first so minimized (0x0) windows do not destroy active views */
     VkSurfaceCapabilitiesKHR caps;
     VkResult r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_pdev, g_surface, &caps);
     if (!check(r, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"))
@@ -497,6 +501,22 @@ int nvn_vk_rebuild_swapchain(void)
         if (h < caps.minImageExtent.height) h = caps.minImageExtent.height;
         if (h > caps.maxImageExtent.height) h = caps.maxImageExtent.height;
     }
+    if (w == 0 || h == 0) {
+        Sleep(16);
+        return 0;
+    }
+
+    if (g_device != VK_NULL_HANDLE)
+        vkDeviceWaitIdle(g_device);
+
+    /* destroy old image views */
+    for (uint32_t i = 0; i < g_sc_count; i++) {
+        if (g_sc_views[i] != VK_NULL_HANDLE) {
+            vkDestroyImageView(g_device, g_sc_views[i], NULL);
+            g_sc_views[i] = VK_NULL_HANDLE;
+        }
+    }
+
     g_sc_width  = w;
     g_sc_height = h;
 
@@ -518,7 +538,7 @@ int nvn_vk_rebuild_swapchain(void)
     }
     free(fmts);
 
-    /* choose present mode: mailbox → immediate → fifo */
+    /* choose present mode: mailbox -> fifo_relaxed -> immediate -> fifo */
     uint32_t npm = 0;
     vkGetPhysicalDeviceSurfacePresentModesKHR(g_pdev, g_surface, &npm, NULL);
     VkPresentModeKHR *pms = (VkPresentModeKHR *)
@@ -526,15 +546,25 @@ int nvn_vk_rebuild_swapchain(void)
     vkGetPhysicalDeviceSurfacePresentModesKHR(g_pdev, g_surface, &npm, pms);
     VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
     const char *env_pm = getenv("NVN_VK_PRESENT");
-    for (uint32_t i = 0; i < npm; i++) {
-        if (pms[i] == VK_PRESENT_MODE_MAILBOX_KHR && !env_pm)
-            present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
-        if (env_pm && strcmp(env_pm, "mailbox") == 0 &&
-            pms[i] == VK_PRESENT_MODE_MAILBOX_KHR)
-            present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
-        if (env_pm && strcmp(env_pm, "immediate") == 0 &&
-            pms[i] == VK_PRESENT_MODE_IMMEDIATE_KHR)
-            present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+    if (!env_pm) {
+        int has_mailbox = 0, has_relaxed = 0, has_imm = 0;
+        for (uint32_t i = 0; i < npm; i++) {
+            if (pms[i] == VK_PRESENT_MODE_MAILBOX_KHR) has_mailbox = 1;
+            else if (pms[i] == VK_PRESENT_MODE_FIFO_RELAXED_KHR) has_relaxed = 1;
+            else if (pms[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) has_imm = 1;
+        }
+        if (has_mailbox) present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
+        else if (has_relaxed) present_mode = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+        else if (has_imm) present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+    } else {
+        for (uint32_t i = 0; i < npm; i++) {
+            if (strcmp(env_pm, "mailbox") == 0 && pms[i] == VK_PRESENT_MODE_MAILBOX_KHR)
+                present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
+            else if (strcmp(env_pm, "immediate") == 0 && pms[i] == VK_PRESENT_MODE_IMMEDIATE_KHR)
+                present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+            else if (strcmp(env_pm, "fifo") == 0 && pms[i] == VK_PRESENT_MODE_FIFO_KHR)
+                present_mode = VK_PRESENT_MODE_FIFO_KHR;
+        }
     }
     free(pms);
 
@@ -556,6 +586,7 @@ int nvn_vk_rebuild_swapchain(void)
     sci.imageExtent.height = h;
     sci.imageArrayLayers = 1;
     sci.imageUsage       = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     sci.preTransform     = caps.currentTransform;
@@ -670,10 +701,23 @@ int nvn_vk_init(void)
 
 /* ---------------------------------------------------------------- present */
 
+extern int nvn_replay_has_drawn(void);
+static uint32_t g_last_sc_idx = 0;
+
+uint32_t nvn_vk_current_image_idx(void)
+{
+    return g_last_sc_idx;
+}
+
 int nvn_vk_present(void)
 {
     if (!g_initialized && !nvn_vk_init())
         return 0;
+
+    {
+        extern void nvn_replay_end_frame(void);
+        nvn_replay_end_frame();
+    }
 
     Frame *f = &g_frames[g_frame_idx % FRAMES_IN_FLIGHT];
 
@@ -693,7 +737,9 @@ int nvn_vk_present(void)
         return 0;
     }
 
-    /* record: transition UNDEFINED→TRANSFER_DST, clear, transition→PRESENT_SRC */
+    g_last_sc_idx = img_idx;
+
+    /* record: if nvn_replay has drawn, preserve swapchain content; else M1 dark navy clear */
     vkResetCommandBuffer(f->cmd, 0);
 
     VkCommandBufferBeginInfo bi = {0};
@@ -701,43 +747,85 @@ int nvn_vk_present(void)
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(f->cmd, &bi);
 
-    /* barrier: UNDEFINED → TRANSFER_DST */
     VkImageMemoryBarrier barr = {0};
     barr.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    barr.oldLayout           = VK_IMAGE_LAYOUT_UNDEFINED;
-    barr.newLayout           = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     barr.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barr.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barr.image               = g_sc_images[img_idx];
     barr.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     barr.subresourceRange.levelCount = 1;
     barr.subresourceRange.layerCount = 1;
-    barr.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    vkCmdPipelineBarrier(f->cmd,
-        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-        VK_PIPELINE_STAGE_TRANSFER_BIT,
-        0, 0, NULL, 0, NULL, 1, &barr);
 
-    /* clear colour: dark navy, pulsing slightly with frame number */
-    float pulse = (float)(g_total_frames % 120) / 120.0f;
-    VkClearColorValue clear_color = {{0.05f, 0.05f + pulse * 0.1f, 0.2f + pulse * 0.3f, 1.0f}};
-    VkImageSubresourceRange range = {0};
-    range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    range.levelCount = 1;
-    range.layerCount = 1;
-    vkCmdClearColorImage(f->cmd, g_sc_images[img_idx],
-                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                         &clear_color, 1, &range);
+    if (nvn_replay_has_drawn()) {
+        if (img_idx == 0) {
+            barr.oldLayout     = VK_IMAGE_LAYOUT_GENERAL;
+            barr.newLayout     = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+            barr.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            barr.dstAccessMask = 0;
+            vkCmdPipelineBarrier(f->cmd,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                0, 0, NULL, 0, NULL, 1, &barr);
+        } else {
+            /* Copy rendered frame from sc_images[0] to sc_images[img_idx] so all 3 swapchain images stay flicker-free */
+            barr.oldLayout     = VK_IMAGE_LAYOUT_UNDEFINED;
+            barr.newLayout     = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            barr.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(f->cmd,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, 0, NULL, 0, NULL, 1, &barr);
 
-    /* barrier: TRANSFER_DST → PRESENT_SRC */
-    barr.oldLayout     = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    barr.newLayout     = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    barr.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    barr.dstAccessMask = 0;
-    vkCmdPipelineBarrier(f->cmd,
-        VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-        0, 0, NULL, 0, NULL, 1, &barr);
+            VkImageCopy cp = {0};
+            cp.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            cp.srcSubresource.layerCount = 1;
+            cp.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            cp.dstSubresource.layerCount = 1;
+            cp.extent.width  = g_sc_width;
+            cp.extent.height = g_sc_height;
+            cp.extent.depth  = 1;
+            vkCmdCopyImage(f->cmd, g_sc_images[0], VK_IMAGE_LAYOUT_GENERAL,
+                           g_sc_images[img_idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+
+            barr.oldLayout     = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            barr.newLayout     = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+            barr.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            barr.dstAccessMask = 0;
+            vkCmdPipelineBarrier(f->cmd,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                0, 0, NULL, 0, NULL, 1, &barr);
+        }
+        { extern void nvn_replay_mark_frame_presented(void); nvn_replay_mark_frame_presented(); }
+    } else {
+        /* M1 fallback clear before any draw calls arrive */
+        barr.oldLayout     = VK_IMAGE_LAYOUT_UNDEFINED;
+        barr.newLayout     = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barr.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(f->cmd,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, NULL, 0, NULL, 1, &barr);
+
+        float pulse = (float)(g_total_frames % 120) / 120.0f;
+        VkClearColorValue clear_color = {{0.05f, 0.05f + pulse * 0.1f, 0.2f + pulse * 0.3f, 1.0f}};
+        VkImageSubresourceRange range = {0};
+        range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        range.levelCount = 1;
+        range.layerCount = 1;
+        vkCmdClearColorImage(f->cmd, g_sc_images[img_idx],
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                             &clear_color, 1, &range);
+
+        barr.oldLayout     = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barr.newLayout     = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        barr.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barr.dstAccessMask = 0;
+        vkCmdPipelineBarrier(f->cmd,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+            0, 0, NULL, 0, NULL, 1, &barr);
+    }
 
     vkEndCommandBuffer(f->cmd);
 
@@ -773,6 +861,40 @@ int nvn_vk_present(void)
 
     g_frame_idx++;
     g_total_frames++;
+
+#ifdef _WIN32
+    {
+        static int s_uncap = -1;
+        if (s_uncap < 0) {
+            const char *u = getenv("NVN_UNCAP_FPS");
+            s_uncap = (u && strcmp(u, "1") == 0) ? 1 : 0;
+        }
+        if (!s_uncap) {
+            static LARGE_INTEGER s_freq = {0};
+            static LONGLONG s_next_qpc = 0;
+            if (s_freq.QuadPart == 0) QueryPerformanceFrequency(&s_freq);
+            LARGE_INTEGER now_li;
+            QueryPerformanceCounter(&now_li);
+            LONGLONG now = now_li.QuadPart;
+            LONGLONG period = s_freq.QuadPart / 60; /* 16.667 ms/frame */
+            if (s_next_qpc == 0) {
+                s_next_qpc = now + period;
+            } else {
+                while (now < s_next_qpc) {
+                    double rem_ms = (double)(s_next_qpc - now) * 1000.0 / (double)s_freq.QuadPart;
+                    if (rem_ms > 2.0) Sleep((DWORD)(rem_ms - 1.5));
+                    else SwitchToThread();
+                    QueryPerformanceCounter(&now_li);
+                    now = now_li.QuadPart;
+                }
+                s_next_qpc += period;
+                if (now > s_next_qpc + period * 2) {
+                    s_next_qpc = now + period;
+                }
+            }
+        }
+    }
+#endif
     return 1;
 }
 

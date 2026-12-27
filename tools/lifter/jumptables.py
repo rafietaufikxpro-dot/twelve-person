@@ -31,15 +31,16 @@ from decode_cs import Unsupported, get_decoder
 
 class Value:
     """What a register holds, as far as the table search knows."""
-    __slots__ = ('kind', 'value', 'index', 'inner', 'width', 'scale')
+    __slots__ = ('kind', 'value', 'index', 'inner', 'width', 'scale', 'read_at')
 
-    def __init__(self, kind, value=None, index=None, inner=None, width=64):
+    def __init__(self, kind, value=None, index=None, inner=None, width=64, read_at=None):
         self.kind = kind          # 'const', 'table' or 'anchor'
         self.value = value        # the address, for 'const'
         self.index = index        # the index register, for 'table'
         self.inner = inner        # the value added to the anchor, for 'anchor'
         self.width = width        # the width of the table entry, in bits
         self.scale = 4            # what an entry is multiplied by
+        self.read_at = read_at    # the instruction address that loaded this table entry
 
     def __repr__(self):
         if self.kind == 'const':
@@ -96,8 +97,9 @@ class TableFinder:
         """
         regs = {}
         tables = []
-        bounds = {}             # the register that holds the index, and its limit
-        used = set()            # the index registers a table was already found for
+        bounds = {}             # reg -> (limit, default_target) from cmp + b.hi/hs/gt/ge
+        pending_cmp = None      # (reg, imm) from the immediately preceding cmp reg, #imm
+        switch_bounds = {}      # target_addr -> (reg, limit) from cmp + b.ls/le/lo/lt
         pending = None          # the table a branch would use, before its branch
         self.reads = []         # the instructions that read a table, in this function
 
@@ -129,30 +131,46 @@ class TableFinder:
                 self._handle_load(ins, regs, at)
 
             elif m.startswith('b.') or ins.op == 'bcond':
-                # the branch that follows the bounds check says where an index that is
-                # too big goes: that is the default case of the table
-                for reg, (limit, target) in list(bounds.items()):
-                    if target is None and reg not in used:
-                        bounds[reg] = (limit, ins.target)
+                cond = m[2:] if m.startswith('b.') else ''
+                if pending_cmp is not None:
+                    reg, imm = pending_cmp
+                    # Range-out branches (hi/gt/hs/ge): target is the default case
+                    if cond in ('hi', 'gt', 'hs', 'ge', 'cs'):
+                        cnt = imm + 1 if cond in ('hi', 'gt') else imm
+                        bounds[reg] = (cnt, ins.target)
+                    # Range-in branches (ls/le/lo/lt): target is the switch block itself
+                    elif cond in ('ls', 'le', 'lo', 'lt', 'cc'):
+                        cnt = imm + 1 if cond in ('ls', 'le') else imm
+                        if ins.target is not None:
+                            switch_bounds[ins.target] = (reg, cnt)
+                    pending_cmp = None
 
             elif m in ('br', 'blr'):
                 value = regs.get(ins.rn)
                 table = self._table_of(value, regs, at, ins.mnemonic)
                 if table is not None:
-                    table.reads = list(self.reads)
-                    # the bounds check on the index says how many entries there are
-                    limit = bounds.get(table.index)
-                    if limit is not None:
-                        table.count = limit[0] + 1
-                        table.default = limit[1]
-                    used.add(table.index)
+                    # Prefer an explicit range-in branch targeting this switch block
+                    matched = None
+                    for tgt, (reg, cnt) in switch_bounds.items():
+                        if reg == table.index and tgt <= at <= tgt + 64:
+                            matched = cnt
+                            break
+                    if matched is not None:
+                        table.count = matched
+                    else:
+                        limit = bounds.pop(table.index, None)
+                        if limit is not None:
+                            table.count = limit[0]
+                            table.default = limit[1]
                     tables.append(table)
                 pending = None
 
             elif m == 'cmp':
                 # the bounds check: what the index is compared against
                 if ins.rm is None and ins.imm is not None:
-                    bounds[ins.rn] = (ins.imm, None)
+                    pending_cmp = (ins.rn, ins.imm)
+                else:
+                    pending_cmp = None
 
             elif m in ('movz', 'movn', 'movk', 'movreg'):
                 # a move changes what the register holds
@@ -208,7 +226,7 @@ class TableFinder:
 
         # the width of the entry comes from the form of the load
         width = {8: 8, 16: 16, 32: 32, 64: 64}.get(ins.mem_width, 64)
-        regs[ins.rd] = Value('table', base.value, index=ins.index, width=width)
+        regs[ins.rd] = Value('table', base.value, index=ins.index, width=width, read_at=at)
         self.reads.append(at)
 
     def _table_of(self, value, regs, at, mnemonic):
@@ -221,12 +239,17 @@ class TableFinder:
                 table = JumpTable(at, inner.value, inner.index, inner.width,
                                   value.value, at)
                 table.scale = getattr(value, 'scale', 4)
+                if inner.read_at is not None:
+                    table.reads = [inner.read_at]
                 return table
             # the anchor plus an index that is not from a table: a plain jump
             return None
         if value.kind == 'table':
             # a table of full addresses: the branch goes straight to the entry
-            return JumpTable(at, value.value, value.index, value.width, None, at)
+            table = JumpTable(at, value.value, value.index, value.width, None, at)
+            if value.read_at is not None:
+                table.reads = [value.read_at]
+            return table
         return None
 
 

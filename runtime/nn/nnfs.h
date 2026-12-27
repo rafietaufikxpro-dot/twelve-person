@@ -51,6 +51,7 @@ int nnfs_create_directory(const char *guest_path);
 /* The mounts. */
 int nnfs_mount_rom(const char *name);
 int nnfs_mount_save_data(const char *name);
+int nnfs_commit_save_data(const char *name);
 int nnfs_unmount(const char *name);
 int nnfs_query_rom_cache_size(uint64_t *out_size);
 

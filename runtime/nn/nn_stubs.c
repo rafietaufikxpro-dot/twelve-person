@@ -61,6 +61,7 @@ int nnfs_write_file(int64_t handle, int64_t offset, const void *buffer,
                     uint64_t size, uint64_t *out_written);
 int nnfs_flush_file(int64_t handle);
 int nnfs_set_file_size(int64_t handle, int64_t size);
+int nnfs_commit_save_data(const char *name);
 int nnfs_open_directory(const char *path, char *out_path, size_t out_size);
 int nnfs_close_directory(int64_t handle);
 int nnfs_directory_count(int64_t handle);
@@ -87,6 +88,10 @@ uint32_t nnhid_led(uint32_t player);
 int nnhid_vibration_permitted(void);
 int nnhid_get_colour(void *colour, uint32_t player);
 int nnhid_send_vibration(const void *device, const void *value);
+int nnhid_get_six_axis_handles(void *out_handles, int count, uint32_t player, uint32_t style);
+int nnhid_get_six_axis_states(void *out_states, int count, const void *handle);
+int nnhid_is_six_axis_at_rest(const void *handle);
+int32_t nnhid_show_controller_support(void *out_info, const void *arg);
 
 /* The sound of the guest. */
 void nnaudio_initialize_audio_out_parameter(void *parameter);
@@ -127,12 +132,11 @@ int nnaudio_get_memory_pool_state(const void *pool);
 int nnaudio_is_memory_pool_attached(const void *pool);
 int nnaudio_request_attach_memory_pool(void *pool);
 int nnaudio_request_detach_memory_pool(void *pool);
-int nnaudio_acquire_voice_slot(void *config, void *voice, int node_id,
-                                int sample_rate, int format,
-                                int channel_count, const void *work,
-                                size_t work_size);
+int nnaudio_acquire_voice_slot(void *config, void *voice, int sample_rate,
+                               int channel_count, int format, int priority,
+                               const void *work, size_t work_size);
 int nnaudio_release_voice_slot(void *config, void *voice);
-void nnaudio_append_wave_buffer(void *voice, const void *wave_buffer);
+int nnaudio_append_wave_buffer(void *voice, const void *wave_buffer);
 void *nnaudio_get_released_wave_buffer(void *voice);
 int nnaudio_get_voice_play_state(const void *voice);
 void nnaudio_set_voice_play_state(void *voice, int state);
@@ -180,44 +184,44 @@ int nnaudio_get_sample_byte_size(int format);
 void nn_stub_call(const char *name, void *a0, void *a1, void *a2, void *a3,
                   void *a4, void *a5, void *a6, void *a7);
 
-void _ZN2nn2fs10CreateFileEPKcl(uint64_t a0, uint64_t a1)
+nn_Result _ZN2nn2fs10CreateFileEPKcl(uint64_t a0, uint64_t a1)
 {
-    nnfs_create_file((const char *)guest_ptr(a0), (int64_t)a1);
+    return nnfs_create_file((const char *)guest_ptr(a0), (int64_t)a1) ? 0 : 0x202;
 }
 
-void _ZN2nn2fs10DeleteFileEPKc(uint64_t a0)
+nn_Result _ZN2nn2fs10DeleteFileEPKc(uint64_t a0)
 {
-    nnfs_delete_file((const char *)guest_ptr(a0));
+    return nnfs_delete_file((const char *)guest_ptr(a0)) ? 0 : 0x202;
 }
 
-void _ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE(uint64_t a0, uint64_t a1)
+nn_Result _ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE(uint64_t a0, uint64_t a1)
 {
-    nnfs_get_file_size((int64_t *)guest_ptr(a0), (int64_t)a1);
+    return nnfs_get_file_size((int64_t *)guest_ptr(a0), (int64_t)a1) ? 0 : 0x202;
 }
 
-void _ZN2nn2fs11SetFileSizeENS0_10FileHandleEl(uint64_t a0, uint64_t a1)
+nn_Result _ZN2nn2fs11SetFileSizeENS0_10FileHandleEl(uint64_t a0, uint64_t a1)
 {
-    nnfs_set_file_size((int64_t)a0, (int64_t)a1);
+    return nnfs_set_file_size((int64_t)a0, (int64_t)a1) ? 0 : 0x202;
 }
 
-void _ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc(uint64_t a0, uint64_t a1)
+nn_Result _ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc(uint64_t a0, uint64_t a1)
 {
-    nnfs_get_entry_type((int64_t *)guest_ptr(a0), (const char *)guest_ptr(a1));
+    return nnfs_get_entry_type((int64_t *)guest_ptr(a0), (const char *)guest_ptr(a1)) ? 0 : 0x202;
 }
 
-void _ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE(uint64_t a0, uint64_t a1)
+nn_Result _ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE(uint64_t a0, uint64_t a1)
 {
-    nnfs_mount_save_data((const char *)guest_ptr(a0));
+    return nnfs_mount_save_data((const char *)guest_ptr(a0)) ? 0 : 0x202;
 }
 
-void _ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci(uint64_t a0, uint64_t a1, uint64_t a2)
+nn_Result _ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci(uint64_t a0, uint64_t a1, uint64_t a2)
 {
-    nnfs_open_directory_out((int64_t *)guest_ptr(a0), (const char *)guest_ptr(a1));
+    return nnfs_open_directory_out((int64_t *)guest_ptr(a0), (const char *)guest_ptr(a1)) ? 0 : 0x202;
 }
 
-void _ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+nn_Result _ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 {
-    nnfs_read_directory_out((int64_t *)guest_ptr(a0), (void *)guest_ptr(a1), (int64_t)a2, (int64_t)a3);
+    return nnfs_read_directory_out((int64_t *)guest_ptr(a0), (void *)guest_ptr(a1), (int64_t)a2, (int64_t)a3) ? 0 : 0x202;
 }
 
 void _ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE(uint64_t a0)
@@ -225,34 +229,36 @@ void _ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE(uint64_t a0)
     nnfs_close_directory((int64_t)a0);
 }
 
-void _ZN2nn2fs14CommitSaveDataEPKc(uint64_t a0)
+nn_Result _ZN2nn2fs14CommitSaveDataEPKc(uint64_t a0)
 {
-    nn_stub_call("nn::fs::CommitSaveData", (void *)(uintptr_t)a0, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    return nnfs_commit_save_data(a0 ? (const char *)guest_ptr(a0) : "save") ? 0 : 0x202;
 }
 
-void _ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE(uint64_t a0)
+nn_Result _ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE(uint64_t a0)
 {
     nn_stub_call("nn::fs::EnsureSaveData", (void *)(uintptr_t)a0, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    return (nn_Result)0;
 }
 
-void _ZN2nn2fs15CreateDirectoryEPKc(uint64_t a0)
+nn_Result _ZN2nn2fs15CreateDirectoryEPKc(uint64_t a0)
 {
-    nnfs_create_directory((const char *)guest_ptr(a0));
+    return nnfs_create_directory((const char *)guest_ptr(a0)) ? 0 : 0x202;
 }
 
-void _ZN2nn2fs17MountAddOnContentEPKciPvm(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+nn_Result _ZN2nn2fs17MountAddOnContentEPKciPvm(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 {
     nn_stub_call("nn::fs::MountAddOnContent", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, (void *)(uintptr_t)a2, (void *)(uintptr_t)a3, NULL, NULL, NULL, NULL);
+    return (nn_Result)0;
 }
 
-void _ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE(uint64_t a0, uint64_t a1)
+nn_Result _ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE(uint64_t a0, uint64_t a1)
 {
-    nnfs_get_directory_count((int64_t *)guest_ptr(a0), (int64_t)a1);
+    return nnfs_get_directory_count((int64_t *)guest_ptr(a0), (int64_t)a1) ? 0 : 0x202;
 }
 
-void _ZN2nn2fs22QueryMountRomCacheSizeEPm(uint64_t a0)
+nn_Result _ZN2nn2fs22QueryMountRomCacheSizeEPm(uint64_t a0)
 {
-    nnfs_query_rom_cache_size((uint64_t *)guest_ptr(a0));
+    return nnfs_query_rom_cache_size((uint64_t *)guest_ptr(a0)) ? 0 : 0x202;
 }
 
 void _ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE(uint64_t a0)
@@ -260,9 +266,10 @@ void _ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE(uint64_t a0)
     nn_stub_call("nn::fs::SetPriorityOnCurrentThread", (void *)(uintptr_t)a0, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
-void _ZN2nn2fs29EnableIndividualFileDataCacheEPKcPvm(uint64_t a0, uint64_t a1, uint64_t a2)
+nn_Result _ZN2nn2fs29EnableIndividualFileDataCacheEPKcPvm(uint64_t a0, uint64_t a1, uint64_t a2)
 {
     nn_stub_call("nn::fs::EnableIndividualFileDataCache", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, (void *)(uintptr_t)a2, NULL, NULL, NULL, NULL, NULL);
+    return (nn_Result)0;
 }
 
 void _ZN2nn2fs30DisableIndividualFileDataCacheEPKc(uint64_t a0)
@@ -270,9 +277,10 @@ void _ZN2nn2fs30DisableIndividualFileDataCacheEPKc(uint64_t a0)
     nn_stub_call("nn::fs::DisableIndividualFileDataCache", (void *)(uintptr_t)a0, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
-void _ZN2nn2fs31QueryMountAddOnContentCacheSizeEPmi(uint64_t a0, uint64_t a1)
+nn_Result _ZN2nn2fs31QueryMountAddOnContentCacheSizeEPmi(uint64_t a0, uint64_t a1)
 {
     nn_stub_call("nn::fs::QueryMountAddOnContentCacheSize", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, NULL, NULL, NULL, NULL, NULL, NULL);
+    return (nn_Result)0;
 }
 
 void _ZN2nn2fs7UnmountEPKc(uint64_t a0)
@@ -280,24 +288,24 @@ void _ZN2nn2fs7UnmountEPKc(uint64_t a0)
     nnfs_unmount((const char *)guest_ptr(a0));
 }
 
-void _ZN2nn2fs8MountRomEPKcPvm(uint64_t a0, uint64_t a1, uint64_t a2)
+nn_Result _ZN2nn2fs8MountRomEPKcPvm(uint64_t a0, uint64_t a1, uint64_t a2)
 {
-    nnfs_mount_rom((const char *)guest_ptr(a0));
+    return nnfs_mount_rom((const char *)guest_ptr(a0)) ? 0 : 0x202;
 }
 
-void _ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci(uint64_t a0, uint64_t a1, uint64_t a2)
+nn_Result _ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci(uint64_t a0, uint64_t a1, uint64_t a2)
 {
-    nnfs_open_file((const char *)guest_ptr(a1), 0, (int64_t *)guest_ptr(a0));
+    return nnfs_open_file((const char *)guest_ptr(a1), ((int)a2 & 2) != 0, (int64_t *)guest_ptr(a0)) ? 0 : 0x202;
 }
 
-void _ZN2nn2fs8ReadFileENS0_10FileHandleElPvm(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+nn_Result _ZN2nn2fs8ReadFileENS0_10FileHandleElPvm(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 {
-    nnfs_read_file_no_count((int64_t)a0, (int64_t)a1, (void *)guest_ptr(a2), (uint64_t)a3);
+    return nnfs_read_file_no_count((int64_t)a0, (int64_t)a1, (void *)guest_ptr(a2), (uint64_t)a3) ? 0 : 0x202;
 }
 
-void _ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
+nn_Result _ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
 {
-    nnfs_read_file_out((uint64_t *)guest_ptr(a0), (int64_t)a1, (int64_t)a2, (void *)guest_ptr(a3), (uint64_t)a4);
+    return nnfs_read_file_out((uint64_t *)guest_ptr(a0), (int64_t)a1, (int64_t)a2, (void *)guest_ptr(a3), (uint64_t)a4) ? 0 : 0x202;
 }
 
 void _ZN2nn2fs9CloseFileENS0_10FileHandleE(uint64_t a0)
@@ -305,14 +313,14 @@ void _ZN2nn2fs9CloseFileENS0_10FileHandleE(uint64_t a0)
     nnfs_close_file((int64_t)a0);
 }
 
-void _ZN2nn2fs9FlushFileENS0_10FileHandleE(uint64_t a0)
+nn_Result _ZN2nn2fs9FlushFileENS0_10FileHandleE(uint64_t a0)
 {
-    nnfs_flush_file((int64_t)a0);
+    return nnfs_flush_file((int64_t)a0) ? 0 : 0x202;
 }
 
-void _ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
+nn_Result _ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
 {
-    nnfs_write_file_out((int64_t)a0, (int64_t)a1, (const void *)guest_ptr(a2), (uint64_t)a3, (uint64_t *)guest_ptr(a4));
+    return nnfs_write_file_out((int64_t)a0, (int64_t)a1, (const void *)guest_ptr(a2), (uint64_t)a3, NULL) ? 0 : 0x202;
 }
 
 void _ZN2nn2oe10InitializeEv()
@@ -345,9 +353,9 @@ void _ZN2nn2oe16EnableScreenShotEv()
     nn_stub_call("nn::oe::EnableScreenShot", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
-void _ZN2nn2oe16GetOperationModeEv()
+int32_t _ZN2nn2oe16GetOperationModeEv()
 {
-    nn_stub_call("nn::oe::GetOperationMode", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    return 1; /* OperationMode_Console (Docked) */
 }
 
 void _ZN2nn2oe17DisableScreenShotEv()
@@ -360,9 +368,9 @@ void _ZN2nn2oe18GetDesiredLanguageEv()
     nn_stub_call("nn::oe::GetDesiredLanguage", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
-void _ZN2nn2oe18GetPerformanceModeEv()
+int32_t _ZN2nn2oe18GetPerformanceModeEv()
 {
-    nn_stub_call("nn::oe::GetPerformanceMode", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    return 1; /* PerformanceMode_Boost (Docked) */
 }
 
 void _ZN2nn2oe18ReportUserIsActiveEv()
@@ -560,9 +568,14 @@ void _ZN2nn2os13FinalizeEventEPNS0_9EventTypeE(uint64_t a0)
     nn_stub_event_finalize((void *)a0);
 }
 
+extern int32_t nn_fiber_init(uint64_t guest_fiber, uint64_t fn, uint64_t arg, uint64_t stack, uint64_t stack_size, int32_t flag);
+extern void nn_fiber_finalize(uint64_t guest_fiber);
+extern void nn_fiber_switch(uint64_t target_guest_fiber);
+extern uint64_t nn_fiber_current(void);
+
 void _ZN2nn2os13FinalizeFiberEPNS0_9FiberTypeE(uint64_t a0)
 {
-    nn_stub_call("nn::os::FinalizeFiber", (void *)(uintptr_t)a0, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    nn_fiber_finalize(a0);
 }
 
 void _ZN2nn2os13FinalizeMutexEPNS0_9MutexTypeE(uint64_t a0)
@@ -582,7 +595,7 @@ void _ZN2nn2os13SetThreadNameEPNS0_10ThreadTypeEPKc(uint64_t a0, uint64_t a1)
 
 void _ZN2nn2os13SwitchToFiberEPNS0_9FiberTypeE(uint64_t a0)
 {
-    nn_stub_call("nn::os::SwitchToFiber", (void *)(uintptr_t)a0, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    nn_fiber_switch(a0);
 }
 
 bool _ZN2nn2os13TryWaitThreadEPNS0_10ThreadTypeE(uint64_t a0)
@@ -628,10 +641,9 @@ void _ZN2nn2os15ClearTimerEventEPNS0_14TimerEventTypeE(uint64_t a0)
     nn_stub_call("nn::os::ClearTimerEvent", (void *)(uintptr_t)a0, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
-nn_os_FiberType* _ZN2nn2os15GetCurrentFiberEv()
+uint64_t _ZN2nn2os15GetCurrentFiberEv()
 {
-    nn_stub_call("nn::os::GetCurrentFiber", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
-    return (nn_os_FiberType*)0;
+    return nn_fiber_current();
 }
 
 void _ZN2nn2os15InitializeEventEPNS0_9EventTypeEbNS0_14EventClearModeE(uint64_t a0, uint64_t a1, uint64_t a2)
@@ -641,8 +653,7 @@ void _ZN2nn2os15InitializeEventEPNS0_9EventTypeEbNS0_14EventClearModeE(uint64_t 
 
 int32_t _ZN2nn2os15InitializeFiberEPNS0_9FiberTypeEPFS2_PvES3_S3_mi(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
-    nn_stub_call("nn::os::InitializeFiber", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, (void *)(uintptr_t)a2, (void *)(uintptr_t)a3, (void *)(uintptr_t)a4, (void *)(uintptr_t)a5, NULL, NULL);
-    return (int32_t)0;
+    return nn_fiber_init(a0, a1, a2, a3, a4, (int32_t)a5);
 }
 
 void _ZN2nn2os15InitializeMutexEPNS0_9MutexTypeEbi(uint64_t a0, uint64_t a1, uint64_t a2)
@@ -668,6 +679,9 @@ void _ZN2nn2os15ReleaseReadLockEPNS0_20ReaderWriterLockTypeE(uint64_t a0)
 
 bool _ZN2nn2os15WaitSystemEventEPNS0_15SystemEventTypeE(uint64_t a0)
 {
+    if (a0 && *(const uint32_t *)((const uint8_t *)guest_ptr(a0) + 0x18) == 0x0000f001u) {
+        return nnaudio_wait_renderer_event(-1) != 0;
+    }
     nn_stub_call("nn::os::WaitSystemEvent", (void *)(uintptr_t)a0, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
     return (bool)0;
 }
@@ -761,6 +775,9 @@ void _ZN2nn2os18FinalizeTimerEventEPNS0_14TimerEventTypeE(uint64_t a0)
 
 bool _ZN2nn2os18TryWaitSystemEventEPNS0_15SystemEventTypeE(uint64_t a0)
 {
+    if (a0 && *(const uint32_t *)((const uint8_t *)guest_ptr(a0) + 0x18) == 0x0000f001u) {
+        return nnaudio_wait_renderer_event(0) != 0;
+    }
     nn_stub_call("nn::os::TryWaitSystemEvent", (void *)(uintptr_t)a0, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
     return (bool)0;
 }
@@ -831,6 +848,9 @@ void _ZN2nn2os20SetThreadNamePointerEPNS0_10ThreadTypeEPKc(uint64_t a0, uint64_t
 
 bool _ZN2nn2os20TimedWaitSystemEventEPNS0_15SystemEventTypeENS_8TimeSpanE(uint64_t a0, uint64_t a1)
 {
+    if (a0 && *(const uint32_t *)((const uint8_t *)guest_ptr(a0) + 0x18) == 0x0000f001u) {
+        return nnaudio_wait_renderer_event((int64_t)a1) != 0;
+    }
     nn_stub_call("nn::os::TimedWaitSystemEvent", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, NULL, NULL, NULL, NULL, NULL, NULL);
     return (bool)0;
 }
@@ -996,24 +1016,41 @@ bool _ZN2nn2os9WaitEventEPNS0_9EventTypeE(uint64_t a0)
     return nn_stub_event_wait((void *)a0, -1);
 }
 
-void _ZN2nn2pl17GetSharedFontSizeENS0_14SharedFontTypeE(uint64_t a0)
+extern uint32_t nn_load_shared_font(void *dst, uint32_t max_sz);
+static uint32_t g_shared_font_size = 0;
+static int g_shared_font_loaded = 0;
+static void load_shared_font_once(void)
 {
-    nn_stub_call("nn::pl::GetSharedFontSize", (void *)(uintptr_t)a0, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    if (g_shared_font_loaded) return;
+    g_shared_font_loaded = 1;
+    g_shared_font_size = nn_load_shared_font(guest_ptr(0x1fc00000ULL), 0x200000u);
 }
 
-void _ZN2nn2pl20GetSharedFontAddressENS0_14SharedFontTypeE(uint64_t a0)
+uint32_t _ZN2nn2pl17GetSharedFontSizeENS0_14SharedFontTypeE(uint64_t a0)
 {
-    nn_stub_call("nn::pl::GetSharedFontAddress", (void *)(uintptr_t)a0, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    (void)a0;
+    load_shared_font_once();
+    return g_shared_font_size;
+}
+
+uint64_t _ZN2nn2pl20GetSharedFontAddressENS0_14SharedFontTypeE(uint64_t a0)
+{
+    (void)a0;
+    load_shared_font_once();
+    return 0x1fc00000ULL;
 }
 
 void _ZN2nn2pl21RequestSharedFontLoadENS0_14SharedFontTypeE(uint64_t a0)
 {
-    nn_stub_call("nn::pl::RequestSharedFontLoad", (void *)(uintptr_t)a0, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    (void)a0;
+    load_shared_font_once();
 }
 
-void _ZN2nn2pl22GetSharedFontLoadStateENS0_14SharedFontTypeE(uint64_t a0)
+uint32_t _ZN2nn2pl22GetSharedFontLoadStateENS0_14SharedFontTypeE(uint64_t a0)
 {
-    nn_stub_call("nn::pl::GetSharedFontLoadState", (void *)(uintptr_t)a0, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    (void)a0;
+    load_shared_font_once();
+    return 1u; /* LoadState_Loaded */
 }
 
 void _ZN2nn2ro10InitializeEv()
@@ -1021,9 +1058,13 @@ void _ZN2nn2ro10InitializeEv()
     nn_stub_call("nn::ro::Initialize", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
-void _ZN2nn2ro10LoadModuleEPNS0_6ModuleEPKvPvmib(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+extern uint32_t nn_ro_load_module(uint64_t module, uint64_t nro_image, uint64_t bss_buf, uint64_t bss_size, int32_t flag);
+extern uint32_t nn_ro_get_buffer_size(uint64_t out_size, uint64_t nro_image);
+
+uint32_t _ZN2nn2ro10LoadModuleEPNS0_6ModuleEPKvPvmib(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
-    nn_stub_call("nn::ro::LoadModule", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, (void *)(uintptr_t)a2, (void *)(uintptr_t)a3, (void *)(uintptr_t)a4, (void *)(uintptr_t)a5, NULL, NULL);
+    (void)a5;
+    return nn_ro_load_module(a0, a1, a2, a3, (int32_t)a4);
 }
 
 void _ZN2nn2ro12UnloadModuleEPNS0_6ModuleE(uint64_t a0)
@@ -1031,14 +1072,15 @@ void _ZN2nn2ro12UnloadModuleEPNS0_6ModuleE(uint64_t a0)
     nn_stub_call("nn::ro::UnloadModule", (void *)(uintptr_t)a0, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
-void _ZN2nn2ro13GetBufferSizeEPmPKv(uint64_t a0, uint64_t a1)
+uint32_t _ZN2nn2ro13GetBufferSizeEPmPKv(uint64_t a0, uint64_t a1)
 {
-    nn_stub_call("nn::ro::GetBufferSize", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, NULL, NULL, NULL, NULL, NULL, NULL);
+    return nn_ro_get_buffer_size(a0, a1);
 }
 
-void _ZN2nn2ro18RegisterModuleInfoEPNS0_16RegistrationInfoEPKv(uint64_t a0, uint64_t a1)
+uint32_t _ZN2nn2ro18RegisterModuleInfoEPNS0_16RegistrationInfoEPKv(uint64_t a0, uint64_t a1)
 {
-    nn_stub_call("nn::ro::RegisterModuleInfo", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, NULL, NULL, NULL, NULL, NULL, NULL);
+    (void)a0; (void)a1;
+    return 0;
 }
 
 void _ZN2nn2ro20UnregisterModuleInfoEPNS0_16RegistrationInfoE(uint64_t a0)
@@ -1171,14 +1213,16 @@ void _ZN2nn2vi8FinalizeEv()
     nn_stub_call("nn::vi::Finalize", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
-void _ZN2nn3aoc16ListAddOnContentEPiii(uint64_t a0, uint64_t a1, uint64_t a2)
+int _ZN2nn3aoc16ListAddOnContentEPiii(uint64_t a0, uint64_t a1, uint64_t a2)
 {
     nn_stub_call("nn::aoc::ListAddOnContent", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, (void *)(uintptr_t)a2, NULL, NULL, NULL, NULL, NULL);
+    return (int)0;
 }
 
-void _ZN2nn3aoc17CountAddOnContentEv()
+int _ZN2nn3aoc17CountAddOnContentEv()
 {
     nn_stub_call("nn::aoc::CountAddOnContent", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    return (int)0;
 }
 
 void _ZN2nn3err19ApplicationErrorArg15SetLanguageCodeERKNS_8settings12LanguageCodeE(uint64_t a0)
@@ -1218,27 +1262,27 @@ void _ZN2nn3err9ShowErrorENS_6ResultE(uint64_t a0)
 
 void _ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj(uint64_t a0, uint64_t a1)
 {
-    nnhid_get_npad_state((void *)guest_ptr(a0), (uint32_t)*(const uint32_t *)a1);
+    nnhid_get_npad_state((void *)guest_ptr(a0), (uint32_t)*(const uint32_t *)guest_ptr(a1));
 }
 
 void _ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj(uint64_t a0, uint64_t a1)
 {
-    nnhid_get_npad_state((void *)guest_ptr(a0), (uint32_t)*(const uint32_t *)a1);
+    nnhid_get_npad_state((void *)guest_ptr(a0), (uint32_t)*(const uint32_t *)guest_ptr(a1));
 }
 
 void _ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyLeftStateERKj(uint64_t a0, uint64_t a1)
 {
-    nnhid_get_npad_state((void *)guest_ptr(a0), (uint32_t)*(const uint32_t *)a1);
+    nnhid_get_npad_state((void *)guest_ptr(a0), (uint32_t)*(const uint32_t *)guest_ptr(a1));
 }
 
 void _ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj(uint64_t a0, uint64_t a1)
 {
-    nnhid_get_npad_state((void *)guest_ptr(a0), (uint32_t)*(const uint32_t *)a1);
+    nnhid_get_npad_state((void *)guest_ptr(a0), (uint32_t)*(const uint32_t *)guest_ptr(a1));
 }
 
 void _ZN2nn3hid12GetNpadStateEPNS0_17NpadJoyRightStateERKj(uint64_t a0, uint64_t a1)
 {
-    nnhid_get_npad_state((void *)guest_ptr(a0), (uint32_t)*(const uint32_t *)a1);
+    nnhid_get_npad_state((void *)guest_ptr(a0), (uint32_t)*(const uint32_t *)guest_ptr(a1));
 }
 
 void _ZN2nn3hid13VibrationNode30DefaultVibrationSampleIntervalE()
@@ -1271,9 +1315,9 @@ void _ZN2nn3hid14VibrationMixerD1Ev()
     nn_stub_call("nn::hid::VibrationMixer::~VibrationMixer", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
-void _ZN2nn3hid15GetNpadStyleSetERKj(uint64_t a0)
+uint32_t _ZN2nn3hid15GetNpadStyleSetERKj(uint64_t a0)
 {
-    nnhid_style((uint32_t)*(const uint32_t *)guest_ptr(a0));
+    return nnhid_style((uint32_t)*(const uint32_t *)guest_ptr(a0));
 }
 
 void _ZN2nn3hid15VibrationPlayer15SetLoopIntervalEi(uint64_t a0)
@@ -1396,9 +1440,9 @@ void _ZN2nn3hid18SwapNpadAssignmentERKjS2_(uint64_t a0, uint64_t a1)
     nnhid_swap((uint32_t)*(const uint32_t *)guest_ptr(a0), (uint32_t)*(const uint32_t *)guest_ptr(a1));
 }
 
-void _ZN2nn3hid19GetPlayerLedPatternERKj(uint64_t a0)
+uint32_t _ZN2nn3hid19GetPlayerLedPatternERKj(uint64_t a0)
 {
-    nnhid_led((uint32_t)*(const uint32_t *)guest_ptr(a0));
+    return nnhid_led((uint32_t)*(const uint32_t *)guest_ptr(a0));
 }
 
 void _ZN2nn3hid20ControllerSupportArg10SetDefaultEv()
@@ -1416,9 +1460,9 @@ void _ZN2nn3hid20GetTouchScreenStatesILm16EEEiPNS0_16TouchScreenStateIXT_EEEi(ui
     nn_stub_call("nn::hid::GetTouchScreenStates<16ul>", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
-void _ZN2nn3hid20IsVibrationPermittedEv()
+bool _ZN2nn3hid20IsVibrationPermittedEv()
 {
-    nnhid_vibration_permitted();
+    return nnhid_vibration_permitted();
 }
 
 void _ZN2nn3hid21InitializeTouchScreenEv()
@@ -1426,24 +1470,24 @@ void _ZN2nn3hid21InitializeTouchScreenEv()
     nnhid_init();
 }
 
-void _ZN2nn3hid21IsSixAxisSensorAtRestERKNS0_19SixAxisSensorHandleE(uint64_t a0)
+bool _ZN2nn3hid21IsSixAxisSensorAtRestERKNS0_19SixAxisSensorHandleE(uint64_t a0)
 {
-    nn_stub_call("nn::hid::IsSixAxisSensorAtRest", (void *)(uintptr_t)a0, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    return nnhid_is_six_axis_at_rest((const void *)guest_ptr(a0)) != 0;
 }
 
-void _ZN2nn3hid21ShowControllerSupportEPNS0_27ControllerSupportResultInfoERKNS0_20ControllerSupportArgE(uint64_t a0, uint64_t a1)
+int32_t _ZN2nn3hid21ShowControllerSupportEPNS0_27ControllerSupportResultInfoERKNS0_20ControllerSupportArgE(uint64_t a0, uint64_t a1)
 {
-    nn_stub_call("nn::hid::ShowControllerSupport", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, NULL, NULL, NULL, NULL, NULL, NULL);
+    return nnhid_show_controller_support((void *)guest_ptr(a0), (const void *)guest_ptr(a1));
 }
 
-void _ZN2nn3hid22GetNpadControllerColorEPNS0_19NpadControllerColorERKj(uint64_t a0, uint64_t a1)
+nn_Result _ZN2nn3hid22GetNpadControllerColorEPNS0_19NpadControllerColorERKj(uint64_t a0, uint64_t a1)
 {
-    nnhid_get_colour((void *)guest_ptr(a0), (uint32_t)*(const uint32_t *)guest_ptr(a1));
+    return nnhid_get_colour((void *)guest_ptr(a0), (uint32_t)*(const uint32_t *)guest_ptr(a1));
 }
 
-void _ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19SixAxisSensorHandleE(uint64_t a0, uint64_t a1, uint64_t a2)
+int32_t _ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19SixAxisSensorHandleE(uint64_t a0, uint64_t a1, uint64_t a2)
 {
-    nn_stub_call("nn::hid::GetSixAxisSensorStates", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, (void *)(uintptr_t)a2, NULL, NULL, NULL, NULL, NULL);
+    return nnhid_get_six_axis_states((void *)guest_ptr(a0), (int)a1, (const void *)guest_ptr(a2));
 }
 
 void _ZN2nn3hid22SetSupportedNpadIdTypeEPKjm(uint64_t a0, uint64_t a1)
@@ -1451,9 +1495,10 @@ void _ZN2nn3hid22SetSupportedNpadIdTypeEPKjm(uint64_t a0, uint64_t a1)
     nn_stub_call("nn::hid::SetSupportedNpadIdType", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
-void _ZN2nn3hid23GetSixAxisSensorHandlesEPNS0_19SixAxisSensorHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+int32_t _ZN2nn3hid23GetSixAxisSensorHandlesEPNS0_19SixAxisSensorHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 {
-    nn_stub_call("nn::hid::GetSixAxisSensorHandles", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, (void *)(uintptr_t)a2, (void *)(uintptr_t)a3, NULL, NULL, NULL, NULL);
+    uint32_t player = a2 ? *(const uint32_t *)guest_ptr(a2) : 0;
+    return nnhid_get_six_axis_handles((void *)guest_ptr(a0), (int)a1, player, (uint32_t)a3);
 }
 
 void _ZN2nn3hid23VibrationNodeConnection10DisconnectEv()
@@ -1516,8 +1561,19 @@ void _ZN2nn3hid27BeginForcedVibrationSessionEv()
     nn_stub_call("nn::hid::BeginForcedVibrationSession", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
+static void init_guest_system_event(uint64_t guest_ev, uint8_t auto_clear)
+{
+    if (!guest_ev) return;
+    uint8_t *ev = (uint8_t *)guest_ptr(guest_ev);
+    for (int i = 0; i < 0x30; i++) ev[i] = 0;
+    *(uint32_t *)(ev + 0x18) = 0xf002u;
+    ev[0x28] = 2; /* InterProcessEvent */
+    ev[0x29] = auto_clear;
+}
+
 void _ZN2nn3hid27BindNpadStyleSetUpdateEventERKjPNS_2os15SystemEventTypeENS3_14EventClearModeE(uint64_t a0, uint64_t a1, uint64_t a2)
 {
+    init_guest_system_event(a1, (uint8_t)(a2 == 1 ? 1 : 0));
     nn_stub_call("nn::hid::BindNpadStyleSetUpdateEvent", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, (void *)(uintptr_t)a2, NULL, NULL, NULL, NULL, NULL);
 }
 
@@ -1668,11 +1724,13 @@ void _ZN2nn3nfp15GetRegisterInfoEPNS0_12RegisterInfoERKNS0_12DeviceHandleE(uint6
 
 void _ZN2nn3nfp19AttachActivateEventEPNS_2os15SystemEventTypeERKNS0_12DeviceHandleE(uint64_t a0, uint64_t a1)
 {
+    init_guest_system_event(a0, 1);
     nn_stub_call("nn::nfp::AttachActivateEvent", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
 void _ZN2nn3nfp21AttachDeactivateEventEPNS_2os15SystemEventTypeERKNS0_12DeviceHandleE(uint64_t a0, uint64_t a1)
 {
+    init_guest_system_event(a0, 1);
     nn_stub_call("nn::nfp::AttachDeactivateEvent", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
@@ -2543,7 +2601,7 @@ void _ZN2nn5audio11RemoveDelayEPNS0_19AudioRendererConfigEPNS0_9DelayTypeEPNS0_1
 
 bool _ZN2nn5audio12IsVoiceValidEPKNS0_9VoiceTypeE(uint64_t a0)
 {
-    return nnaudio_is_voice_valid((const void *)a0);
+    return nnaudio_is_voice_valid((const void *)guest_ptr(a0));
 }
 
 void _ZN2nn5audio12RemoveReverbEPNS0_19AudioRendererConfigEPNS0_10ReverbTypeEPNS0_10SubMixTypeE(uint64_t a0, uint64_t a1, uint64_t a2)
@@ -2563,37 +2621,38 @@ void _ZN2nn5audio12SetDelayTimeEPNS0_9DelayTypeENS_8TimeSpanE(uint64_t a0, uint6
 
 nn_Result _ZN2nn5audio12StopAudioOutEPNS0_8AudioOutE(uint64_t a0)
 {
-    return nnaudio_stop_audio_out((void *)a0);
+    return nnaudio_stop_audio_out((void *)guest_ptr(a0));
 }
 
-nn_Result _ZN2nn5audio13AcquireSubMixEPNS0_19AudioRendererConfigEPNS0_10SubMixTypeEii(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+bool _ZN2nn5audio13AcquireSubMixEPNS0_19AudioRendererConfigEPNS0_10SubMixTypeEii(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 {
-    return nnaudio_acquire_sub_mix((void *)a0, (void *)a1, (int)a2, (int)a3);
+    return nnaudio_acquire_sub_mix((void *)guest_ptr(a0), (void *)guest_ptr(a1), (int)a2, (int)a3) == 0;
 }
 
-void _ZN2nn5audio13AddDeviceSinkEPNS0_19AudioRendererConfigEPNS0_14DeviceSinkTypeEPNS0_12FinalMixTypeEPKaiPKc(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+bool _ZN2nn5audio13AddDeviceSinkEPNS0_19AudioRendererConfigEPNS0_14DeviceSinkTypeEPNS0_12FinalMixTypeEPKaiPKc(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
-    nnaudio_add_device_sink((void *)a0, (void *)a1, (void *)a2, (const char *)guest_ptr(a5));
+    nnaudio_add_device_sink((void *)guest_ptr(a0), (void *)guest_ptr(a1), (void *)guest_ptr(a2), (const char *)guest_ptr(a5));
+    return true;
 }
 
 nn_Result _ZN2nn5audio13CloseAudioOutEPNS0_8AudioOutE(uint64_t a0)
 {
-    return nnaudio_close_audio_out((void *)a0);
+    return nnaudio_close_audio_out((void *)guest_ptr(a0));
 }
 
 int32_t _ZN2nn5audio13GetSinkNodeIdEPKNS0_14DeviceSinkTypeE(uint64_t a0)
 {
-    return nnaudio_get_sink_node_id((const void *)a0);
+    return nnaudio_get_sink_node_id((const void *)guest_ptr(a0));
 }
 
 int32_t _ZN2nn5audio13GetSinkNodeIdEPKNS0_22CircularBufferSinkTypeE(uint64_t a0)
 {
-    return nnaudio_get_sink_node_id((const void *)a0);
+    return nnaudio_get_sink_node_id((const void *)guest_ptr(a0));
 }
 
 nn_Result _ZN2nn5audio13ReleaseSubMixEPNS0_19AudioRendererConfigEPNS0_10SubMixTypeE(uint64_t a0, uint64_t a1)
 {
-    return nnaudio_release_sub_mix((void *)a0, (void *)a1);
+    return nnaudio_release_sub_mix((void *)guest_ptr(a0), (void *)guest_ptr(a1));
 }
 
 void _ZN2nn5audio13SetAuxEnabledEPNS0_7AuxTypeEb(uint64_t a0, uint64_t a1)
@@ -2603,12 +2662,12 @@ void _ZN2nn5audio13SetAuxEnabledEPNS0_7AuxTypeEb(uint64_t a0, uint64_t a1)
 
 void _ZN2nn5audio13SetVoicePitchEPNS0_9VoiceTypeEf(uint64_t a0, float a1)
 {
-    nnaudio_set_voice_pitch((void *)a0, a1);
+    nnaudio_set_voice_pitch((void *)guest_ptr(a0), a1);
 }
 
 nn_Result _ZN2nn5audio13StartAudioOutEPNS0_8AudioOutE(uint64_t a0)
 {
-    return nnaudio_start_audio_out((void *)a0);
+    return nnaudio_start_audio_out((void *)guest_ptr(a0));
 }
 
 void _ZN2nn5audio14AddI3dl2ReverbEPNS0_19AudioRendererConfigEPNS0_15I3dl2ReverbTypeEPvmPNS0_10SubMixTypeEi(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
@@ -2623,7 +2682,7 @@ void _ZN2nn5audio14AddI3dl2ReverbEPNS0_19AudioRendererConfigEPNS0_15I3dl2ReverbT
 
 int32_t _ZN2nn5audio14GetVoiceNodeIdEPKNS0_9VoiceTypeE(uint64_t a0)
 {
-    return nnaudio_get_voice_node_id((const void *)a0);
+    return nnaudio_get_voice_node_id((const void *)guest_ptr(a0));
 }
 
 void _ZN2nn5audio14IsAuxRemovableEPKNS0_7AuxTypeE(uint64_t a0)
@@ -2638,17 +2697,17 @@ void _ZN2nn5audio14SetDelayInGainEPNS0_9DelayTypeEf(uint64_t a0, float a1)
 
 void _ZN2nn5audio14SetVoiceVolumeEPNS0_9VoiceTypeEf(uint64_t a0, float a1)
 {
-    nnaudio_set_voice_volume((void *)a0, a1);
+    nnaudio_set_voice_volume((void *)guest_ptr(a0), a1);
 }
 
-nn_Result _ZN2nn5audio15AcquireFinalMixEPNS0_19AudioRendererConfigEPNS0_12FinalMixTypeEi(uint64_t a0, uint64_t a1, uint64_t a2)
+bool _ZN2nn5audio15AcquireFinalMixEPNS0_19AudioRendererConfigEPNS0_12FinalMixTypeEi(uint64_t a0, uint64_t a1, uint64_t a2)
 {
-    return nnaudio_acquire_final_mix((void *)a0, (void *)a1, (int)a2);
+    return nnaudio_acquire_final_mix((void *)guest_ptr(a0), (void *)guest_ptr(a1), (int)a2) == 0;
 }
 
 int32_t _ZN2nn5audio15GetSubMixNodeIdEPKNS0_10SubMixTypeE(uint64_t a0)
 {
-    return nnaudio_get_sub_mix_node_id((const void *)a0);
+    return nnaudio_get_sub_mix_node_id((const void *)guest_ptr(a0));
 }
 
 void _ZN2nn5audio15PerformanceInfo15MoveToNextFrameEv()
@@ -2673,7 +2732,7 @@ void _ZN2nn5audio15PerformanceInfoD1Ev()
 
 nn_Result _ZN2nn5audio15ReleaseFinalMixEPNS0_19AudioRendererConfigEPNS0_12FinalMixTypeE(uint64_t a0, uint64_t a1)
 {
-    return nnaudio_release_final_mix((void *)a0, (void *)a1);
+    return nnaudio_release_final_mix((void *)guest_ptr(a0), (void *)guest_ptr(a1));
 }
 
 void _ZN2nn5audio15SetDelayDryGainEPNS0_9DelayTypeEf(uint64_t a0, float a1)
@@ -2688,17 +2747,17 @@ void _ZN2nn5audio15SetDelayEnabledEPNS0_9DelayTypeEb(uint64_t a0, uint64_t a1)
 
 void _ZN2nn5audio15SetSubMixVolumeEPNS0_10SubMixTypeEf(uint64_t a0, float a1)
 {
-    nnaudio_set_sub_mix_volume((void *)a0, a1);
+    nnaudio_set_sub_mix_volume((void *)guest_ptr(a0), a1);
 }
 
-nn_Result _ZN2nn5audio16AcquireVoiceSlotEPNS0_19AudioRendererConfigEPNS0_9VoiceTypeEiiNS0_12SampleFormatEiPKvm(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
+bool _ZN2nn5audio16AcquireVoiceSlotEPNS0_19AudioRendererConfigEPNS0_9VoiceTypeEiiNS0_12SampleFormatEiPKvm(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
 {
-    return nnaudio_acquire_voice_slot((void *)a0, (void *)a1, (int)a2, (int)a3, (int)a4, (int)a5, (const void *)guest_ptr(a6), (size_t)a7);
+    return nnaudio_acquire_voice_slot((void *)guest_ptr(a0), (void *)guest_ptr(a1), (int)a2, (int)a3, (int)a4, (int)a5, a6 ? (const void *)guest_ptr(a6) : NULL, (size_t)a7) == 0;
 }
 
-void _ZN2nn5audio16AppendWaveBufferEPNS0_9VoiceTypeEPKNS0_10WaveBufferE(uint64_t a0, uint64_t a1)
+bool _ZN2nn5audio16AppendWaveBufferEPNS0_9VoiceTypeEPKNS0_10WaveBufferE(uint64_t a0, uint64_t a1)
 {
-    nnaudio_append_wave_buffer((void *)a0, (const void *)guest_ptr(a1));
+    return nnaudio_append_wave_buffer((void *)guest_ptr(a0), (const void *)guest_ptr(a1)) != 0;
 }
 
 int32_t _ZN2nn5audio16GetAuxSampleRateEPKNS0_7AuxTypeE(uint64_t a0)
@@ -2714,7 +2773,7 @@ void _ZN2nn5audio16IsDelayRemovableEPKNS0_9DelayTypeE(uint64_t a0)
 
 nn_Result _ZN2nn5audio16ReleaseVoiceSlotEPNS0_19AudioRendererConfigEPNS0_9VoiceTypeE(uint64_t a0, uint64_t a1)
 {
-    return nnaudio_release_voice_slot((void *)a0, (void *)a1);
+    return nnaudio_release_voice_slot((void *)guest_ptr(a0), (void *)guest_ptr(a1));
 }
 
 void _ZN2nn5audio16SetReverbDryGainEPNS0_10ReverbTypeEf(uint64_t a0, float a1)
@@ -2734,12 +2793,12 @@ void _ZN2nn5audio16SetReverbOutGainEPNS0_10ReverbTypeEf(uint64_t a0, float a1)
 
 void _ZN2nn5audio16SetVoicePriorityEPNS0_9VoiceTypeEi(uint64_t a0, uint64_t a1)
 {
-    nnaudio_set_voice_priority((void *)a0, (int)a1);
+    nnaudio_set_voice_priority((void *)guest_ptr(a0), (int)a1);
 }
 
-nn_Result _ZN2nn5audio17AcquireMemoryPoolEPNS0_19AudioRendererConfigEPNS0_14MemoryPoolTypeEPvm(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+bool _ZN2nn5audio17AcquireMemoryPoolEPNS0_19AudioRendererConfigEPNS0_14MemoryPoolTypeEPvm(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 {
-    return nnaudio_acquire_memory_pool((void *)guest_ptr(a0), (void *)guest_ptr(a1), (void *)guest_ptr(a2), (size_t)a3);
+    return nnaudio_acquire_memory_pool((void *)guest_ptr(a0), (void *)guest_ptr(a1), (void *)guest_ptr(a2), (size_t)a3) == 0;
 }
 
 int32_t _ZN2nn5audio17GetAuxSampleCountEPKNS0_7AuxTypeE(uint64_t a0)
@@ -2755,7 +2814,7 @@ int32_t _ZN2nn5audio17GetSampleByteSizeENS0_12SampleFormatE(uint64_t a0)
 
 int32_t _ZN2nn5audio17GetVoicePlayStateEPKNS0_9VoiceTypeE(uint64_t a0)
 {
-    return nnaudio_get_voice_play_state((const void *)a0);
+    return nnaudio_get_voice_play_state((const void *)guest_ptr(a0));
 }
 
 void _ZN2nn5audio17IsReverbRemovableEPKNS0_10ReverbTypeE(uint64_t a0)
@@ -2765,7 +2824,7 @@ void _ZN2nn5audio17IsReverbRemovableEPKNS0_10ReverbTypeE(uint64_t a0)
 
 nn_Result _ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleEPNS_2os11SystemEventERKNS0_22AudioRendererParameterEPvm(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
 {
-    return nnaudio_open_renderer((uint64_t *)guest_ptr(a0), (void *)a1, (const void *)guest_ptr(a2), (void *)guest_ptr(a3), (size_t)a4);
+    return nnaudio_open_renderer((uint64_t *)guest_ptr(a0), (void *)guest_ptr(a1), (const void *)guest_ptr(a2), (void *)guest_ptr(a3), (size_t)a4);
 }
 
 void _ZN2nn5audio17ReadAuxSendBufferEPNS0_7AuxTypeEPii(uint64_t a0, uint64_t a1, uint64_t a2)
@@ -2775,7 +2834,7 @@ void _ZN2nn5audio17ReadAuxSendBufferEPNS0_7AuxTypeEPii(uint64_t a0, uint64_t a1,
 
 nn_Result _ZN2nn5audio17ReleaseMemoryPoolEPNS0_19AudioRendererConfigEPNS0_14MemoryPoolTypeE(uint64_t a0, uint64_t a1)
 {
-    return nnaudio_release_memory_pool((void *)a0, (void *)a1);
+    return nnaudio_release_memory_pool((void *)guest_ptr(a0), (void *)guest_ptr(a1));
 }
 
 void _ZN2nn5audio17RemoveI3dl2ReverbEPNS0_19AudioRendererConfigEPNS0_15I3dl2ReverbTypeEPNS0_10SubMixTypeE(uint64_t a0, uint64_t a1, uint64_t a2)
@@ -2790,7 +2849,7 @@ void _ZN2nn5audio17RemoveI3dl2ReverbEPNS0_19AudioRendererConfigEPNS0_15I3dl2Reve
 
 void _ZN2nn5audio17SetAudioOutVolumeEPNS0_8AudioOutEf(uint64_t a0, float a1)
 {
-    nnaudio_set_audio_out_volume((void *)a0, a1);
+    nnaudio_set_audio_out_volume((void *)guest_ptr(a0), a1);
 }
 
 void _ZN2nn5audio17SetAuxInputOutputEPNS0_7AuxTypeEPKaS4_i(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
@@ -2810,17 +2869,17 @@ void _ZN2nn5audio17SetReverbLateModeEPNS0_10ReverbTypeENS1_8LateModeE(uint64_t a
 
 void _ZN2nn5audio17SetVoiceMixVolumeEPNS0_9VoiceTypeEPNS0_10SubMixTypeEfii(uint64_t a0, uint64_t a1, float a2, uint64_t a3, uint64_t a4)
 {
-    nnaudio_set_voice_mix_volume((void *)a0, (void *)a1, a2, (int)a3, (int)a4);
+    nnaudio_set_voice_mix_volume((void *)guest_ptr(a0), (void *)guest_ptr(a1), a2, (int)a3, (int)a4);
 }
 
 void _ZN2nn5audio17SetVoiceMixVolumeEPNS0_9VoiceTypeEPNS0_12FinalMixTypeEfii(uint64_t a0, uint64_t a1, float a2, uint64_t a3, uint64_t a4)
 {
-    nnaudio_set_voice_mix_volume((void *)a0, (void *)a1, a2, (int)a3, (int)a4);
+    nnaudio_set_voice_mix_volume((void *)guest_ptr(a0), (void *)guest_ptr(a1), a2, (int)a3, (int)a4);
 }
 
 void _ZN2nn5audio17SetVoicePlayStateEPNS0_9VoiceTypeENS1_9PlayStateE(uint64_t a0, uint64_t a1)
 {
-    nnaudio_set_voice_play_state((void *)a0, (int)a1);
+    nnaudio_set_voice_play_state((void *)guest_ptr(a0), (int)a1);
 }
 
 nn_Result _ZN2nn5audio17StopAudioRendererENS0_19AudioRendererHandleE(uint64_t a0)
@@ -2835,7 +2894,7 @@ nn_Result _ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE(uint64_t a
 
 int32_t _ZN2nn5audio18GetMemoryPoolStateEPKNS0_14MemoryPoolTypeE(uint64_t a0)
 {
-    return nnaudio_get_memory_pool_state((const void *)a0);
+    return nnaudio_get_memory_pool_state((const void *)guest_ptr(a0));
 }
 
 void _ZN2nn5audio18SetReverbDecayTimeEPNS0_10ReverbTypeENS_8TimeSpanE(uint64_t a0, uint64_t a1)
@@ -2855,17 +2914,17 @@ void _ZN2nn5audio18SetReverbEarlyModeEPNS0_10ReverbTypeENS1_9EarlyModeE(uint64_t
 
 void _ZN2nn5audio18SetSubMixMixVolumeEPNS0_10SubMixTypeEPNS0_12FinalMixTypeEfii(uint64_t a0, uint64_t a1, float a2, uint64_t a3, uint64_t a4)
 {
-    nnaudio_set_sub_mix_mix_volume((void *)a0, (void *)a1, a2, (int)a3, (int)a4);
+    nnaudio_set_sub_mix_mix_volume((void *)guest_ptr(a0), (void *)guest_ptr(a1), a2, (int)a3, (int)a4);
 }
 
 void _ZN2nn5audio18SetSubMixMixVolumeEPNS0_10SubMixTypeES2_fii(uint64_t a0, uint64_t a1, float a2, uint64_t a3, uint64_t a4)
 {
-    nnaudio_set_sub_mix_mix_volume((void *)a0, (void *)a1, a2, (int)a3, (int)a4);
+    nnaudio_set_sub_mix_mix_volume((void *)guest_ptr(a0), (void *)guest_ptr(a1), a2, (int)a3, (int)a4);
 }
 
 void _ZN2nn5audio18SetVoiceSrcQualityEPNS0_9VoiceTypeENS1_10SrcQualityE(uint64_t a0, uint64_t a1)
 {
-    nnaudio_set_voice_src_quality((void *)a0, (int)a1);
+    nnaudio_set_voice_src_quality((void *)guest_ptr(a0), (int)a1);
 }
 
 nn_Result _ZN2nn5audio18StartAudioRendererENS0_19AudioRendererHandleE(uint64_t a0)
@@ -2885,7 +2944,7 @@ nn_Result _ZN2nn5audio19ListAudioDeviceNameEPNS0_15AudioDeviceNameEi(uint64_t a0
 
 nn_Result _ZN2nn5audio19OpenDefaultAudioOutEPNS0_8AudioOutERKNS0_17AudioOutParameterE(uint64_t a0, uint64_t a1)
 {
-    return nnaudio_open_default_audio_out((void *)a0, (const void *)guest_ptr(a1));
+    return nnaudio_open_default_audio_out((void *)guest_ptr(a0), (const void *)guest_ptr(a1));
 }
 
 void _ZN2nn5audio19SetDelayInputOutputEPNS0_9DelayTypeEPKaS4_i(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
@@ -2895,7 +2954,7 @@ void _ZN2nn5audio19SetDelayInputOutputEPNS0_9DelayTypeEPKaS4_i(uint64_t a0, uint
 
 void _ZN2nn5audio19SetDownMixParameterEPNS0_14DeviceSinkTypeEPKNS1_16DownMixParameterE(uint64_t a0, uint64_t a1)
 {
-    nnaudio_set_down_mix_parameter((void *)a0, (const void *)guest_ptr(a1));
+    nnaudio_set_down_mix_parameter((void *)guest_ptr(a0), (const void *)guest_ptr(a1));
 }
 
 void _ZN2nn5audio19SetReverbColorationEPNS0_10ReverbTypeEf(uint64_t a0, float a1)
@@ -2910,27 +2969,27 @@ void _ZN2nn5audio19SetReverbReverbGainEPNS0_10ReverbTypeEf(uint64_t a0, float a1
 
 void _ZN2nn5audio19SetVoiceDestinationEPNS0_19AudioRendererConfigEPNS0_9VoiceTypeEPNS0_10SubMixTypeE(uint64_t a0, uint64_t a1, uint64_t a2)
 {
-    nnaudio_set_voice_destination((void *)a0, (void *)guest_ptr(a1), (void *)guest_ptr(a2));
+    nnaudio_set_voice_destination((void *)guest_ptr(a0), (void *)guest_ptr(a1), (void *)guest_ptr(a2));
 }
 
 void _ZN2nn5audio19SetVoiceDestinationEPNS0_19AudioRendererConfigEPNS0_9VoiceTypeEPNS0_12FinalMixTypeE(uint64_t a0, uint64_t a1, uint64_t a2)
 {
-    nnaudio_set_voice_destination((void *)a0, (void *)guest_ptr(a1), (void *)guest_ptr(a2));
+    nnaudio_set_voice_destination((void *)guest_ptr(a0), (void *)guest_ptr(a1), (void *)guest_ptr(a2));
 }
 
 bool _ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBufferE(uint64_t a0, uint64_t a1)
 {
-    return nnaudio_append_audio_out_buffer((void *)a0, (void *)guest_ptr(a1));
+    return nnaudio_append_audio_out_buffer((void *)guest_ptr(a0), (void *)guest_ptr(a1));
 }
 
 bool _ZN2nn5audio20IsMemoryPoolAttachedEPKNS0_14MemoryPoolTypeE(uint64_t a0)
 {
-    return nnaudio_is_memory_pool_attached((const void *)a0);
+    return nnaudio_is_memory_pool_attached((const void *)guest_ptr(a0));
 }
 
 bool _ZN2nn5audio20IsVoiceDroppedFlagOnEPKNS0_9VoiceTypeE(uint64_t a0)
 {
-    return nnaudio_is_voice_dropped((const void *)a0);
+    return nnaudio_is_voice_dropped((const void *)guest_ptr(a0));
 }
 
 void _ZN2nn5audio20SetDelayFeedbackGainEPNS0_9DelayTypeEf(uint64_t a0, float a1)
@@ -2945,12 +3004,12 @@ void _ZN2nn5audio20SetReverbInputOutputEPNS0_10ReverbTypeEPKaS4_i(uint64_t a0, u
 
 void _ZN2nn5audio20SetSubMixDestinationEPNS0_19AudioRendererConfigEPNS0_10SubMixTypeEPNS0_12FinalMixTypeE(uint64_t a0, uint64_t a1, uint64_t a2)
 {
-    nnaudio_set_sub_mix_destination((void *)a0, (void *)guest_ptr(a1), (void *)guest_ptr(a2));
+    nnaudio_set_sub_mix_destination((void *)guest_ptr(a0), (void *)guest_ptr(a1), (void *)guest_ptr(a2));
 }
 
 void _ZN2nn5audio20SetSubMixDestinationEPNS0_19AudioRendererConfigEPNS0_10SubMixTypeES4_(uint64_t a0, uint64_t a1, uint64_t a2)
 {
-    nnaudio_set_sub_mix_destination((void *)a0, (void *)guest_ptr(a1), (void *)guest_ptr(a2));
+    nnaudio_set_sub_mix_destination((void *)guest_ptr(a0), (void *)guest_ptr(a1), (void *)guest_ptr(a2));
 }
 
 void _ZN2nn5audio20WriteAuxReturnBufferEPNS0_7AuxTypeEPKii(uint64_t a0, uint64_t a1, uint64_t a2)
@@ -2965,17 +3024,17 @@ void _ZN2nn5audio21AddCircularBufferSinkEPNS0_19AudioRendererConfigEPNS0_22Circu
 
 uint32_t _ZN2nn5audio21GetAudioOutSampleRateEPKNS0_8AudioOutE(uint64_t a0)
 {
-    return nnaudio_get_audio_out_sample_rate((const void *)a0);
+    return nnaudio_get_audio_out_sample_rate((const void *)guest_ptr(a0));
 }
 
 void* _ZN2nn5audio21GetReleasedWaveBufferEPNS0_9VoiceTypeE(uint64_t a0)
 {
-    return nnaudio_get_released_wave_buffer((void *)a0);
+    return (void *)(uintptr_t)guest_addr(nnaudio_get_released_wave_buffer((void *)guest_ptr(a0)));
 }
 
 void _ZN2nn5audio21SetAudioOutBufferInfoEPNS0_14AudioOutBufferEPvmm(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 {
-    nnaudio_set_audio_out_buffer_info((void *)a0, (void *)guest_ptr(a1), (size_t)a2, (size_t)a3);
+    nnaudio_set_audio_out_buffer_info((void *)guest_ptr(a0), (void *)guest_ptr(a1), (size_t)a2, (size_t)a3);
 }
 
 void _ZN2nn5audio21SetDelayChannelSpreadEPNS0_9DelayTypeEf(uint64_t a0, float a1)
@@ -3025,22 +3084,22 @@ void _ZN2nn5audio22SetI3dl2ReverbRoomGainEPNS0_15I3dl2ReverbTypeEf(uint64_t a0, 
 
 uint32_t _ZN2nn5audio23GetAudioOutChannelCountEPKNS0_8AudioOutE(uint64_t a0)
 {
-    return nnaudio_get_audio_out_channel_count((const void *)a0);
+    return nnaudio_get_audio_out_channel_count((const void *)guest_ptr(a0));
 }
 
 int32_t _ZN2nn5audio23GetAudioOutSampleFormatEPKNS0_8AudioOutE(uint64_t a0)
 {
-    return nnaudio_get_audio_out_sample_format((const void *)a0);
+    return nnaudio_get_audio_out_sample_format((const void *)guest_ptr(a0));
 }
 
 nn_Result _ZN2nn5audio23RequestAttachMemoryPoolEPNS0_14MemoryPoolTypeE(uint64_t a0)
 {
-    return nnaudio_request_attach_memory_pool((void *)a0);
+    return nnaudio_request_attach_memory_pool((void *)guest_ptr(a0));
 }
 
 nn_Result _ZN2nn5audio23RequestDetachMemoryPoolEPNS0_14MemoryPoolTypeE(uint64_t a0)
 {
-    return nnaudio_request_detach_memory_pool((void *)a0);
+    return nnaudio_request_detach_memory_pool((void *)guest_ptr(a0));
 }
 
 nn_Result _ZN2nn5audio24GetActiveAudioDeviceNameEPNS0_15AudioDeviceNameE(uint64_t a0)
@@ -3060,17 +3119,17 @@ void _ZN2nn5audio24SetI3dl2ReverbRoomHfGainEPNS0_15I3dl2ReverbTypeEf(uint64_t a0
 
 uint64_t _ZN2nn5audio25GetAudioOutBufferDataSizeEPKNS0_14AudioOutBufferE(uint64_t a0)
 {
-    return nnaudio_get_audio_out_buffer_data_size((const void *)a0);
+    return nnaudio_get_audio_out_buffer_data_size((const void *)guest_ptr(a0));
 }
 
 void* _ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE(uint64_t a0)
 {
-    return nnaudio_get_released_audio_out_buffer((void *)a0);
+    return (void *)(uintptr_t)guest_addr(nnaudio_get_released_audio_out_buffer((void *)guest_ptr(a0)));
 }
 
 int64_t _ZN2nn5audio25GetVoicePlayedSampleCountEPKNS0_9VoiceTypeE(uint64_t a0)
 {
-    return nnaudio_get_voice_played_sample_count((const void *)a0);
+    return nnaudio_get_voice_played_sample_count((const void *)guest_ptr(a0));
 }
 
 void _ZN2nn5audio25SetI3dl2ReverbHfReferenceEPNS0_15I3dl2ReverbTypeEf(uint64_t a0, float a1)
@@ -3090,7 +3149,7 @@ void _ZN2nn5audio25SetPerformanceFrameBufferEPNS0_19AudioRendererConfigEPvm(uint
 
 float _ZN2nn5audio26GetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameE(uint64_t a0)
 {
-    return nnaudio_get_device_output_volume((const void *)a0);
+    return nnaudio_get_device_output_volume((const void *)guest_ptr(a0));
 }
 
 nn_Result _ZN2nn5audio26RequestUpdateAudioRendererENS0_19AudioRendererHandleEPKNS0_19AudioRendererConfigE(uint64_t a0, uint64_t a1)
@@ -3100,12 +3159,12 @@ nn_Result _ZN2nn5audio26RequestUpdateAudioRendererENS0_19AudioRendererHandleEPKN
 
 void _ZN2nn5audio26SetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameEf(uint64_t a0, float a1)
 {
-    nnaudio_set_device_output_volume((const void *)a0, a1);
+    nnaudio_set_device_output_volume((const void *)guest_ptr(a0), a1);
 }
 
 void _ZN2nn5audio26SetDownMixParameterEnabledEPNS0_14DeviceSinkTypeEb(uint64_t a0, uint64_t a1)
 {
-    nnaudio_set_down_mix_parameter_enabled((void *)a0, (int)a1);
+    nnaudio_set_down_mix_parameter_enabled((void *)guest_ptr(a0), (int)a1);
 }
 
 void _ZN2nn5audio27InitializeAudioOutParameterEPNS0_17AudioOutParameterE(uint64_t a0)
@@ -3120,7 +3179,7 @@ void* _ZN2nn5audio28GetAudioOutBufferDataPointerEPKNS0_14AudioOutBufferE(uint64_
 
 int64_t _ZN2nn5audio28GetAudioOutPlayedSampleCountEPKNS0_8AudioOutE(uint64_t a0)
 {
-    return nnaudio_get_audio_out_played_sample_count((const void *)a0);
+    return nnaudio_get_audio_out_played_sample_count((const void *)guest_ptr(a0));
 }
 
 void _ZN2nn5audio28InitializePolyphaseResamplerEPNS0_22PolyphaseResamplerTypeEPvmiiibf(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, float a7)
@@ -3136,7 +3195,7 @@ nn_Result _ZN2nn5audio29ExecuteAudioRendererRenderingENS0_19AudioRendererHandleE
 uint64_t _ZN2nn5audio29GetRequiredBufferSizeForDelayENS_8TimeSpanEii(uint64_t a0, uint64_t a1, uint64_t a2)
 {
     nn_stub_call("nn::audio::GetRequiredBufferSizeForDelay", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, (void *)(uintptr_t)a2, NULL, NULL, NULL, NULL, NULL);
-    return (uint64_t)0;
+    return (uint64_t)0x10000;
 }
 
 int32_t _ZN2nn5audio29GetResamplerOutputSampleCountEPKNS0_13ResamplerTypeEi(uint64_t a0, uint64_t a1)
@@ -3162,7 +3221,7 @@ void _ZN2nn5audio29SetI3dl2ReverbReflectionsGainEPNS0_15I3dl2ReverbTypeEf(uint64
 
 void _ZN2nn5audio29SetVoiceBiquadFilterParameterEPNS0_9VoiceTypeEiRKNS0_21BiquadFilterParameterE(uint64_t a0, uint64_t a1, uint64_t a2)
 {
-    nnaudio_set_voice_biquad_filter((void *)a0, (int)a1, (const void *)guest_ptr(a2));
+    nnaudio_set_voice_biquad_filter((void *)guest_ptr(a0), (int)a1, (const void *)guest_ptr(a2));
 }
 
 uint64_t _ZN2nn5audio30GetAudioRendererWorkBufferSizeERKNS0_22AudioRendererParameterE(uint64_t a0)
@@ -3173,7 +3232,7 @@ uint64_t _ZN2nn5audio30GetAudioRendererWorkBufferSizeERKNS0_22AudioRendererParam
 uint64_t _ZN2nn5audio30GetRequiredBufferSizeForReverbEii(uint64_t a0, uint64_t a1)
 {
     nn_stub_call("nn::audio::GetRequiredBufferSizeForReverb", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, NULL, NULL, NULL, NULL, NULL, NULL);
-    return (uint64_t)0;
+    return (uint64_t)0x10000;
 }
 
 void _ZN2nn5audio31ProcessPolyphaseResamplerBufferEPNS0_22PolyphaseResamplerTypeEPiPsmPKsi(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
@@ -3198,13 +3257,13 @@ void _ZN2nn5audio32SetReverbHighFrequencyDecayRatioEPNS0_10ReverbTypeEf(uint64_t
 
 int64_t _ZN2nn5audio33GetAudioRendererElapsedFrameCountEPKNS0_19AudioRendererConfigE(uint64_t a0)
 {
-    return nnaudio_elapsed_frames((const void *)a0);
+    return nnaudio_elapsed_frames((const void *)guest_ptr(a0));
 }
 
 uint64_t _ZN2nn5audio33GetRequiredBufferSizeForResamplerEi(uint64_t a0)
 {
     nn_stub_call("nn::audio::GetRequiredBufferSizeForResampler", (void *)(uintptr_t)a0, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
-    return (uint64_t)0;
+    return (uint64_t)0x4000;
 }
 
 void _ZN2nn5audio33SetI3dl2ReverbLateReverbDecayTimeEPNS0_15I3dl2ReverbTypeENS_8TimeSpanE(uint64_t a0, uint64_t a1)
@@ -3230,7 +3289,7 @@ void _ZN2nn5audio33SetI3dl2ReverbReflectionDelayTimeEPNS0_15I3dl2ReverbTypeENS_8
 uint64_t _ZN2nn5audio35GetRequiredBufferSizeForI3dl2ReverbEii(uint64_t a0, uint64_t a1)
 {
     nn_stub_call("nn::audio::GetRequiredBufferSizeForI3dl2Reverb", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, NULL, NULL, NULL, NULL, NULL, NULL);
-    return (uint64_t)0;
+    return (uint64_t)0x10000;
 }
 
 uint64_t _ZN2nn5audio36GetAudioRendererConfigWorkBufferSizeERKNS0_22AudioRendererParameterE(uint64_t a0)
@@ -3245,7 +3304,8 @@ void _ZN2nn5audio36SetI3dl2ReverbLateReverbHfDecayRatioEPNS0_15I3dl2ReverbTypeEf
 
 nn_Result _ZN2nn5audio39AcquireAudioDeviceNotificationForOutputEPNS_2os11SystemEventE(uint64_t a0)
 {
-    return nnaudio_acquire_device_notification((void *)a0);
+    init_guest_system_event(a0, 1);
+    return nnaudio_acquire_device_notification((void *)guest_ptr(a0));
 }
 
 int32_t _ZN2nn5audio41GetActiveAudioDeviceChannelCountForOutputEv()
@@ -3256,25 +3316,25 @@ int32_t _ZN2nn5audio41GetActiveAudioDeviceChannelCountForOutputEv()
 uint64_t _ZN2nn5audio41GetRequiredBufferSizeForPerformanceFramesERKNS0_22AudioRendererParameterE(uint64_t a0)
 {
     nn_stub_call("nn::audio::GetRequiredBufferSizeForPerformanceFrames", (void *)(uintptr_t)a0, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
-    return (uint64_t)0;
+    return (uint64_t)0x4000;
 }
 
 uint64_t _ZN2nn5audio42GetRequiredBufferSizeForCircularBufferSinkEPKNS0_22AudioRendererParameterEiiNS0_12SampleFormatE(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 {
     nn_stub_call("nn::audio::GetRequiredBufferSizeForCircularBufferSink", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, (void *)(uintptr_t)a2, (void *)(uintptr_t)a3, NULL, NULL, NULL, NULL);
-    return (uint64_t)0;
+    return (uint64_t)0x10000;
 }
 
 uint64_t _ZN2nn5audio42GetRequiredBufferSizeForPolyphaseResamplerEiiib(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 {
     nn_stub_call("nn::audio::GetRequiredBufferSizeForPolyphaseResampler", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, (void *)(uintptr_t)a2, (void *)(uintptr_t)a3, NULL, NULL, NULL, NULL);
-    return (uint64_t)0;
+    return (uint64_t)0x4000;
 }
 
 uint64_t _ZN2nn5audio43GetRequiredBufferSizeForAuxSendReturnBufferEPKNS0_22AudioRendererParameterEii(uint64_t a0, uint64_t a1, uint64_t a2)
 {
     nn_stub_call("nn::audio::GetRequiredBufferSizeForAuxSendReturnBuffer", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, (void *)(uintptr_t)a2, NULL, NULL, NULL, NULL, NULL);
-    return (uint64_t)0;
+    return (uint64_t)0x10000;
 }
 
 int32_t _ZN2nn5audio49CalculatePolyphaseResamplerActualOutputSampleRateEii(uint64_t a0, uint64_t a1)
@@ -3788,9 +3848,11 @@ void _ZN2nn5swkbd10MakePresetEPNS0_14KeyboardConfigENS0_6PresetE(uint64_t a0, ui
     nn_stub_call("nn::swkbd::MakePreset", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
-void _ZN2nn5swkbd12ShowKeyboardEPNS0_6StringERKNS0_15ShowKeyboardArgE(uint64_t a0, uint64_t a1)
+extern uint32_t nn_swkbd_show_keyboard(uint64_t a0, uint64_t a1);
+
+uint32_t _ZN2nn5swkbd12ShowKeyboardEPNS0_6StringERKNS0_15ShowKeyboardArgE(uint64_t a0, uint64_t a1)
 {
-    nn_stub_call("nn::swkbd::ShowKeyboard", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, NULL, NULL, NULL, NULL, NULL, NULL);
+    return nn_swkbd_show_keyboard(a0, a1);
 }
 
 void _ZN2nn5swkbd14InlineKeyboard10InitializeEPv(uint64_t a0)
@@ -3928,9 +3990,9 @@ void _ZN2nn5swkbd25GetRequiredWorkBufferSizeEi(uint64_t a0)
     nn_stub_call("nn::swkbd::GetRequiredWorkBufferSize", (void *)(uintptr_t)a0, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
-void _ZN2nn5swkbd27GetRequiredStringBufferSizeEv()
+uint64_t _ZN2nn5swkbd27GetRequiredStringBufferSizeEv()
 {
-    nn_stub_call("nn::swkbd::GetRequiredStringBufferSize", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+    return 0x7D4ULL;
 }
 
 void _ZN2nn5swkbd34GetRequiredTextCheckWorkBufferSizeEv()
@@ -6233,7 +6295,9 @@ uint64_t nvgr_set_video_timestamp(uint64_t a0, uint64_t a1, uint64_t a2, uint64_
 
 uint64_t nvnBootstrapLoader(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 {
-    return (uint64_t)(uintptr_t)nvn_bootstrap_loader((const char *)a0);
+    extern uint64_t nvn_guest_proc_address(const char *name);
+    (void)a1; (void)a2; (void)a3;
+    return nvn_guest_proc_address(a0 ? (const char *)guest_ptr(a0) : NULL);
 }
 
 uint64_t property_get(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
@@ -6414,4 +6478,24 @@ uint64_t vsprintf(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
 {
     nn_stub_call("vsprintf", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
     return 0;
+}
+
+void _ZN2nv18InitializeGraphicsEPvm(uint64_t a0, uint64_t a1)
+{
+    nn_stub_call("nv::InitializeGraphics", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, NULL, NULL, NULL, NULL, NULL, NULL);
+}
+
+void _ZN2nv16FinalizeGraphicsEv()
+{
+    nn_stub_call("nv::FinalizeGraphics", NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+}
+
+void _ZN2nv20SetGraphicsAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+    nn_stub_call("nv::SetGraphicsAllocator", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, (void *)(uintptr_t)a2, (void *)(uintptr_t)a3, NULL, NULL, NULL, NULL);
+}
+
+void _ZN2nv28SetGraphicsDevtoolsAllocatorEPFPvmmS0_EPFvS0_S0_EPFS0_S0_mS0_ES0_(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+    nn_stub_call("nv::SetGraphicsDevtoolsAllocator", (void *)(uintptr_t)a0, (void *)(uintptr_t)a1, (void *)(uintptr_t)a2, (void *)(uintptr_t)a3, NULL, NULL, NULL, NULL);
 }

@@ -126,7 +126,7 @@ CTYPES = {
 # The bodies of the symbols that are not C++. The loader of NVN gives the function
 # the game asks for; the rest of the C API is answered for now.
 C_BODIES = {
-    'nvnBootstrapLoader': 'return (uint64_t)(uintptr_t)nvn_bootstrap_loader((const char *)a0);',
+    'nvnBootstrapLoader': 'return (uint64_t)(uintptr_t)nvn_bootstrap_loader((const char *)guest_ptr(a0));',
     'nnResultIsSuccess': 'return 1;',
     'nnResultIsFailure': 'return 0;',
 }
@@ -140,7 +140,7 @@ C_BODIES = {
 GUEST_POINTERS = {
     # nn::fs: the paths are strings of the guest, the out-parameters are its memory
     'OpenFile': [0, 1], 'CreateFile': [0], 'DeleteFile': [0], 'CreateDirectory': [0],
-    'GetFileSize': [0], 'ReadFile': [0, 3, 4], 'ReadFile/4': [2], 'WriteFile': [2, 4],
+    'GetFileSize': [0], 'ReadFile': [0, 3], 'ReadFile/4': [2], 'WriteFile': [2],
     'GetEntryType': [0, 1], 'GetDirectoryEntryCount': [0],
     'ReadDirectory': [0, 1], 'OpenDirectory': [0, 1], 'Unmount': [0],
     'MountRom': [0], 'MountSaveData': [0], 'QueryMountRomCacheSize': [0],
@@ -148,36 +148,79 @@ GUEST_POINTERS = {
     'DisconnectNpad': [0], 'SwapNpadAssignment': [0, 1],
     'GetPlayerLedPattern': [0], 'GetNpadStyleSet': [0],
     'GetNpadControllerColor': [0, 1], 'SendVibrationValue': [0, 1],
-    'GetNpadState/2': [0], 'GetTouchScreenStates/2': [0],
-    # nn::audio: the parameters and the buffers
+    'GetNpadState/2': [0, 1], 'GetTouchScreenStates/2': [0],
+    # nn::audio: all guest-allocated structs, parameters, and buffers
     'InitializeAudioOutParameter': [0],
-    'OpenDefaultAudioOut': [1],
-    'SetAudioOutBufferInfo': [1],
+    'OpenDefaultAudioOut': [0, 1],
+    'CloseAudioOut': [0],
+    'StartAudioOut': [0],
+    'StopAudioOut': [0],
+    'SetAudioOutVolume': [0],
+    'GetAudioOutSampleRate': [0],
+    'GetAudioOutChannelCount': [0],
+    'GetAudioOutSampleFormat': [0],
+    'GetAudioOutPlayedSampleCount': [0],
+    'SetAudioOutBufferInfo': [0, 1],
     'GetAudioOutBufferDataPointer': [0],
-    'AppendAudioOutBuffer': [1],
+    'GetAudioOutBufferDataSize': [0],
+    'AppendAudioOutBuffer': [0, 1],
+    'GetReleasedAudioOutBuffer': [0],
     'InitializeAudioRendererParameter': [0],
     'IsValidAudioRendererParameter': [0],
     'GetAudioRendererWorkBufferSize': [0],
     'GetAudioRendererConfigWorkBufferSize': [0],
-    'OpenAudioRenderer': [0, 2, 3],
+    'OpenAudioRenderer': [0, 1, 2, 3],
     'RequestUpdateAudioRenderer': [1],
+    'GetAudioRendererElapsedFrameCount': [0],
     'InitializeAudioRendererConfig': [0, 1, 2],
     'AcquireMemoryPool': [0, 1, 2],
-    'AcquireVoiceSlot': [6],
-    'AppendWaveBuffer': [1],
-    'SetVoiceBiquadFilterParameter': [2],
-    'SetVoiceDestination': [1, 2],
-    'SetSubMixDestination': [1, 2],
-    'SetDownMixParameter': [1],
-    'AddDeviceSink': [5],
+    'ReleaseMemoryPool': [0, 1],
+    'GetMemoryPoolState': [0],
+    'IsMemoryPoolAttached': [0],
+    'RequestAttachMemoryPool': [0],
+    'RequestDetachMemoryPool': [0],
+    'AcquireVoiceSlot': [0, 1, 6],
+    'ReleaseVoiceSlot': [0, 1],
+    'AppendWaveBuffer': [0, 1],
+    'GetReleasedWaveBuffer': [0],
+    'GetVoicePlayState': [0],
+    'SetVoicePlayState': [0],
+    'GetVoicePlayedSampleCount': [0],
+    'SetVoiceVolume': [0],
+    'SetVoicePitch': [0],
+    'SetVoicePriority': [0],
+    'SetVoiceDestination': [0, 1, 2],
+    'SetVoiceMixVolume': [0, 1],
+    'SetVoiceSrcQuality': [0],
+    'SetVoiceBiquadFilterParameter': [0, 2],
+    'IsVoiceValid': [0],
+    'IsVoiceDroppedFlagOn': [0],
+    'GetVoiceNodeId': [0],
+    'AcquireSubMix': [0, 1],
+    'ReleaseSubMix': [0, 1],
+    'SetSubMixVolume': [0],
+    'SetSubMixDestination': [0, 1, 2],
+    'SetSubMixMixVolume': [0, 1],
+    'GetSubMixNodeId': [0],
+    'AcquireFinalMix': [0, 1],
+    'ReleaseFinalMix': [0, 1],
+    'AddDeviceSink': [0, 1, 2, 5],
+    'GetSinkNodeId': [0],
+    'SetDownMixParameter': [0, 1],
+    'SetDownMixParameterEnabled': [0],
+    'AcquireAudioDeviceNotificationForOutput': [0],
     'GetActiveAudioDeviceName': [0],
     'ListAudioDeviceName': [0],
+    'GetAudioDeviceOutputVolume': [0],
+    'SetAudioDeviceOutputVolume': [0],
 }
 
 # The functions that give the guest a pointer to its own memory. The host pointer
 # has to go back as the guest's address, or the guest would use the host's.
 GUEST_POINTER_RESULTS = {
     'GetAudioOutBufferDataPointer',
+    'GetReleasedAudioOutBuffer',
+    'GetReleasedWaveBuffer',
     'GetAudioRendererBufferDataPointer',
     'GetAudioRendererWorkBufferPointer',
     'GetAudioRendererConfigWorkBufferPointer',
@@ -215,31 +258,31 @@ REAL_BODIES = {
     'TryWaitThread': 'return nn_stub_thread_try_wait((void *)a0);',
 
     # ---- nn::fs ----
-    'OpenFile': 'nnfs_open_file((const char *)a1, 0, (int64_t *)a0);',
+    'OpenFile': 'return nnfs_open_file((const char *)a1, ((int)a2 & 2) != 0, (int64_t *)a0) ? 0 : 0x202;',
     'CloseFile': 'nnfs_close_file((int64_t)a0);',
-    'FlushFile': 'nnfs_flush_file((int64_t)a0);',
-    'SetFileSize': 'nnfs_set_file_size((int64_t)a0, (int64_t)a1);',
-    'CreateFile': 'nnfs_create_file((const char *)a0, (int64_t)a1);',
-    'DeleteFile': 'nnfs_delete_file((const char *)a0);',
-    'CreateDirectory': 'nnfs_create_directory((const char *)a0);',
-    'GetFileSize': 'nnfs_get_file_size((int64_t *)a0, (int64_t)a1);',
-    'ReadFile': 'nnfs_read_file_out((uint64_t *)a0, (int64_t)a1, (int64_t)a2, '
-                '(void *)a3, (uint64_t)a4);',
+    'FlushFile': 'return nnfs_flush_file((int64_t)a0) ? 0 : 0x202;',
+    'SetFileSize': 'return nnfs_set_file_size((int64_t)a0, (int64_t)a1) ? 0 : 0x202;',
+    'CreateFile': 'return nnfs_create_file((const char *)a0, (int64_t)a1) ? 0 : 0x202;',
+    'DeleteFile': 'return nnfs_delete_file((const char *)a0) ? 0 : 0x202;',
+    'CreateDirectory': 'return nnfs_create_directory((const char *)a0) ? 0 : 0x202;',
+    'GetFileSize': 'return nnfs_get_file_size((int64_t *)a0, (int64_t)a1) ? 0 : 0x202;',
+    'ReadFile': 'return nnfs_read_file_out((uint64_t *)a0, (int64_t)a1, (int64_t)a2, '
+                '(void *)a3, (uint64_t)a4) ? 0 : 0x202;',
     # the form of reading a file that does not give the number of bytes
-    'ReadFile/4': 'nnfs_read_file_no_count((int64_t)a0, (int64_t)a1, (void *)a2, '
-                  '(uint64_t)a3);',
-    'WriteFile': 'nnfs_write_file_out((int64_t)a0, (int64_t)a1, (const void *)a2, '
-                 '(uint64_t)a3, (uint64_t *)a4);',
-    'GetEntryType': 'nnfs_get_entry_type((int64_t *)a0, (const char *)a1);',
-    'GetDirectoryEntryCount': 'nnfs_get_directory_count((int64_t *)a0, (int64_t)a1);',
-    'ReadDirectory': 'nnfs_read_directory_out((int64_t *)a0, (void *)a1, '
-                     '(int64_t)a2, (int64_t)a3);',
-    'OpenDirectory': 'nnfs_open_directory_out((int64_t *)a0, (const char *)a1);',
+    'ReadFile/4': 'return nnfs_read_file_no_count((int64_t)a0, (int64_t)a1, (void *)a2, '
+                  '(uint64_t)a3) ? 0 : 0x202;',
+    'WriteFile': 'return nnfs_write_file_out((int64_t)a0, (int64_t)a1, (const void *)a2, '
+                 '(uint64_t)a3, NULL) ? 0 : 0x202;',
+    'GetEntryType': 'return nnfs_get_entry_type((int64_t *)a0, (const char *)a1) ? 0 : 0x202;',
+    'GetDirectoryEntryCount': 'return nnfs_get_directory_count((int64_t *)a0, (int64_t)a1) ? 0 : 0x202;',
+    'ReadDirectory': 'return nnfs_read_directory_out((int64_t *)a0, (void *)a1, '
+                     '(int64_t)a2, (int64_t)a3) ? 0 : 0x202;',
+    'OpenDirectory': 'return nnfs_open_directory_out((int64_t *)a0, (const char *)a1) ? 0 : 0x202;',
     'CloseDirectory': 'nnfs_close_directory((int64_t)a0);',
     'Unmount': 'nnfs_unmount((const char *)a0);',
-    'MountRom': 'nnfs_mount_rom((const char *)a0);',
-    'MountSaveData': 'nnfs_mount_save_data((const char *)a0);',
-    'QueryMountRomCacheSize': 'nnfs_query_rom_cache_size((uint64_t *)a0);',
+    'MountRom': 'return nnfs_mount_rom((const char *)a0) ? 0 : 0x202;',
+    'MountSaveData': 'return nnfs_mount_save_data((const char *)a0) ? 0 : 0x202;',
+    'QueryMountRomCacheSize': 'return nnfs_query_rom_cache_size((uint64_t *)a0) ? 0 : 0x202;',
 
     # ---- nn::hid ----
     'InitializeNpad': 'nnhid_init();',
@@ -250,7 +293,7 @@ REAL_BODIES = {
     'IsVibrationPermitted': 'return nnhid_vibration_permitted();',
     'GetPlayerLedPattern': 'return nnhid_led((uint32_t)*(const uint32_t *)a0);',
     'GetNpadStyleSet': 'return nnhid_style((uint32_t)*(const uint32_t *)a0);',
-    'GetNpadControllerColor': 'nnhid_get_colour((void *)a0, '
+    'GetNpadControllerColor': 'return nnhid_get_colour((void *)a0, '
                               '(uint32_t)*(const uint32_t *)a1);',
     'SendVibrationValue': 'nnhid_send_vibration((const void *)a0, (const void *)a1);',
     # the state of a controller: the same body for every style
